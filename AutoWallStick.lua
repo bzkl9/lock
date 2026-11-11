@@ -117,7 +117,7 @@ local CONFIG = {
 
 	-- shortest line along the wall (straight across recesses / the dent of an L, tight round curves)
 	BRIDGE = true,
-	BRIDGE_DISTANCE = 20,          -- how far ahead along the wall it looks (raise for longer shortcuts)
+	BRIDGE_DISTANCE = 40,          -- how far ahead along the wall it looks (raise for longer shortcuts)
 	BRIDGE_STEP = 2,
 	RECESS_DEPTH = 6,              -- how deep a recess/dent it will look into to find the wall beyond it
 	BRIDGE_MAX_ANGLE = 40,         -- never aims more than this many degrees in toward the wall
