@@ -30,10 +30,10 @@
 
 	Only real walls count: steep, at least WALL_HIGH tall (stairs, curbs and short blocks aren't walls),
 	and never anything with a Humanoid (players, NPCs, the killer). IGNORE_PATHS folders are ignored
-	completely (KillerDoors by default).
+	completely, as if they weren't there (Map > Ingame > Map > KillerWallNEW and > MapBoundaries > KillerDoors).
 
-	Keys: Z on/off.  F6 debug overlay.  F7 copy the last few seconds of what it did (paste it to me).
-	F8 lap timer (start/stop; compare the same route with Z on and off).
+	Keys: numpad 1 on/off.  F6 debug overlay.  F7 copy the last few seconds of what it did (paste it to me).
+	F8 lap timer (start/stop; compare the same route with the script on and off).
 
 	Tweak live: _G.AutoWallStickController.Config.STICK_DETECT_DISTANCE = 5
 ]]
@@ -81,24 +81,31 @@ _G.AutoWallStickController = controller
 -- CONFIG
 ------------------------------------------------------------------------
 local CONFIG = {
-	TOGGLE_KEY = Enum.KeyCode.Z,
+	TOGGLE_KEY = Enum.KeyCode.KeypadOne, -- numpad 1
 	SHIFTLOCK_DISABLES = false,    -- true = no sticking while shift lock is on
 
 	-- folders (paths from Workspace) whose parts are completely ignored: never stuck to, never avoided
 	IGNORE_PATHS = {
 		{ "Map", "Ingame", "Map", "MapBoundaries", "KillerDoors" },
+		{ "Map", "Ingame", "Map", "KillerWallNEW" },
 	},
+	-- the folders above are also ignored by name wherever they turn up (any copy, any case, after reloads),
+	-- and so is anything with a name listed here
+	IGNORE_NAMES = {},
+	RESPECT_COLLISION_GROUP = true, -- anything your character physically passes through is ignored too
 
 	-- sticking
 	STICK_DETECT_DISTANCE = 4,     -- walls closer than this (from your center) pull you in
-	DESIRED_WALL_DISTANCE = 1.3,   -- your center is kept this far from the wall
+	DESIRED_WALL_DISTANCE = 1.2,   -- your center is kept this far from the wall (your body is ~1: 0.2 gap)
 	STICK_DOT = 0.18,              -- grabs a wall only if you're not steering away from it more than this (~10 deg)
 	BLEND_FROM = 0.1,              -- steering away more than this (~6 deg) it starts easing off...
 	LEAVE_DOT = 0.3,               -- ...and lets go past this (~17 deg)
+	CURVE_TURN_RATE = 90,          -- turning your camera toward the wall this fast (deg/s) = you're going round it...
+	CURVE_EXTRA = 0.35,            -- ...so it forgives this much more "steering away" (camera behind the curve)
 	HEAD_ON_DOT = 0.35,            -- less "along" than this = you're pushing into the wall (keeps its side)
 	SIDE_MEMORY = 0.6,             -- seconds a picked side is kept while you push into the wall
 	HUG_LOOKAHEAD = 2.5,           -- how sharply it pulls you onto your line when there's no long view
-	STEER_SMOOTHING = 0.04,        -- seconds
+	STEER_SMOOTHING = 0.04,        -- seconds (on curves it leads by this much, so it doesn't drift wide)
 	GRACE_KEEP_SECONDS = 0.12,     -- keep the last wall this long if it's briefly not seen
 	SWITCH_MARGIN = 0.5,           -- another wall must be this much closer to switch to it
 
@@ -114,6 +121,7 @@ local CONFIG = {
 	BRIDGE_STEP = 2,
 	RECESS_DEPTH = 6,              -- how deep a recess/dent it will look into to find the wall beyond it
 	BRIDGE_MAX_ANGLE = 40,         -- never aims more than this many degrees in toward the wall
+	BRIDGE_CLEARANCE = 0.1,        -- straight lines past curves/corners keep at least this gap
 
 	-- small obstacles
 	AVOID = true,                  -- along walls
@@ -127,10 +135,10 @@ local CONFIG = {
 	REACT_SLOPE = 1.0,             -- it starts moving out (offset needed x this) + REACT_MARGIN studs before it
 	REACT_MARGIN = 1.5,            -- (the last moment that still gets past smoothly)
 	MAX_DETOUR = 6,                -- along walls: furthest out it will move your line
-	DETOUR_STEP = 0.5,
+	DETOUR_STEP = 0.25,
 	BODY_RADIUS = 1.2,             -- body size for "will I hit it" (your body is ~1; a little margin)
 	BODY_HEIGHTS = { 2.0, 3.5 },   -- above your feet
-	WALL_GAP = 0.3,                -- bumps/trim sticking out of the wall less than this aren't obstacles
+	WALL_GAP = 0.2,                -- bumps/trim sticking out of the wall less than this aren't obstacles
 	STEP_UP = 1.2,                 -- rises up to this (stairs, curbs) you just walk up: never obstacles
 
 	-- shift lock speed
@@ -186,8 +194,10 @@ local freeSide, freeUntil, freeMove = 0, 0, nil
 local stuckTime, stuckTries, freeTime = 0, 0, 0
 local escapeDir, escapeUntil, escapeStart, escapeGoal, escapeInput, escapeEarlyOk = nil, 0, 0, nil, nil, false
 local bodyTurning = false
-local dbg = { dist = nil, away = nil }
-local stats = { escapes = 0, detours = 0, corners = 0, backward = 0, offLine = 0 }
+local prevMove, inputYawRate = nil, 0       -- how fast your input direction is turning (rad/s)
+local lastTarget, targetRate = nil, 0       -- how fast the line is turning (for the curve lead)
+local dbg = { dist = nil, away = nil, follow = 0 }
+local stats = { escapes = 0, detours = 0, corners = 0, backward = 0, offLine = 0, ignoredHits = 0 }
 local pendingEvent = nil
 
 local function event(text)
@@ -195,7 +205,8 @@ local function event(text)
 end
 
 ------------------------------------------------------------------------
--- WHAT RAYS IGNORE: players, anything with a Humanoid, IGNORE_PATHS, our own visuals
+-- WHAT RAYS IGNORE (as if it wasn't there): players and anything with a Humanoid, the ignored folders
+-- (and everything inside them), anything your character physically passes through, our own visuals
 ------------------------------------------------------------------------
 local VIS_NAME = "AutoWallStick_Visuals"
 local params = RaycastParams.new()
@@ -204,7 +215,11 @@ params.IgnoreWater = true
 params.RespectCanCollide = true -- walk-through decorations don't count
 
 local ignoredChars = {}         -- [model] = true
-local ownerCache = setmetatable({}, { __mode = "k" }) -- part -> character model, or time it was checked
+local ignoredFolders = {}       -- [instance] = true: the ignored folders found in the map
+local ignoredParts = setmetatable({}, { __mode = "k" }) -- parts caught by the hit check (belt and braces)
+local ownerCache = setmetatable({}, { __mode = "k" })   -- part -> character model, or time it was checked
+local ignoreCache = setmetatable({}, { __mode = "k" })  -- part -> ignored folder it's in, or time it was checked
+local reported = setmetatable({}, { __mode = "k" })
 
 local function findPath(names)
 	local inst = workspace
@@ -215,6 +230,27 @@ local function findPath(names)
 	return inst
 end
 
+-- names that are ignored wherever they are (any case): IGNORE_NAMES + the last name of every IGNORE_PATHS
+local nameSet = {}
+local function rebuildNameSet()
+	local set = {}
+	for _, n in ipairs(CONFIG.IGNORE_NAMES) do set[string.lower(n)] = true end
+	for _, path in ipairs(CONFIG.IGNORE_PATHS) do set[string.lower(path[#path])] = true end
+	nameSet = set
+end
+rebuildNameSet()
+
+-- the collision group of the part of your character that actually bumps into things
+local function characterGroup()
+	if char then
+		for _, n in ipairs({ "HumanoidRootPart", "LowerTorso", "UpperTorso", "Torso" }) do
+			local p = char:FindFirstChild(n)
+			if p and p:IsA("BasePart") and p.CanCollide then return p.CollisionGroup end
+		end
+	end
+	return "Default"
+end
+
 local lastFilterRefresh = 0
 local function refreshFilter()
 	local list = {}
@@ -223,16 +259,51 @@ local function refreshFilter()
 	end
 	for _, path in ipairs(CONFIG.IGNORE_PATHS) do
 		local inst = findPath(path) -- looked up every refresh: works when the map reloads
-		if inst then list[#list + 1] = inst end
+		if inst then ignoredFolders[inst] = true end
+	end
+	for f in pairs(ignoredFolders) do
+		if f.Parent then
+			list[#list + 1] = f
+			if not reported[f] then
+				reported[f] = true
+				local n = 0
+				for _, d in ipairs(f:GetDescendants()) do
+					if d:IsA("BasePart") then n += 1 end
+				end
+				if f:IsA("BasePart") then n += 1 end
+				print(string.format("[AutoWallStick] ignoring %s (%d parts in it)", f:GetFullName(), n))
+			end
+		else
+			ignoredFolders[f] = nil
+		end
 	end
 	for m in pairs(ignoredChars) do
 		if m.Parent then list[#list + 1] = m else ignoredChars[m] = nil end
 	end
+	for part in pairs(ignoredParts) do
+		if part.Parent then list[#list + 1] = part else ignoredParts[part] = nil end
+	end
 	local vis = workspace:FindFirstChild(VIS_NAME)
 	if vis then list[#list + 1] = vis end
 	params.FilterDescendantsInstances = list
+	if CONFIG.RESPECT_COLLISION_GROUP then
+		pcall(function() params.CollisionGroup = characterGroup() end)
+	end
 end
-refreshFilter()
+
+-- every copy already in the map (the map may also load later: see DescendantAdded below)
+do
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if nameSet[string.lower(d.Name)] then ignoredFolders[d] = true end
+	end
+	refreshFilter()
+	for _, path in ipairs(CONFIG.IGNORE_PATHS) do
+		if not findPath(path) then
+			print("[AutoWallStick] not in the map right now (picked up when it loads): Workspace > "
+				.. table.concat(path, " > "))
+		end
+	end
+end
 
 -- the character model (anything with a Humanoid) this part belongs to, if any
 local function characterOf(inst)
@@ -252,34 +323,63 @@ local function characterOf(inst)
 	return nil
 end
 
-local function ignoreCharacter(m)
-	if ignoredChars[m] then
-		refreshFilter()
-		return
+-- the ignored folder this part is in (or is), checked up through all its parents by name
+local function ignoredFolderOf(inst)
+	local c = ignoreCache[inst]
+	local now = os.clock()
+	if typeof(c) == "Instance" then return c end
+	if type(c) == "number" and now - c < 2 then return nil end
+	local a = inst
+	while a and a ~= workspace and a ~= game do
+		if ignoredFolders[a] or nameSet[string.lower(a.Name)] then
+			ignoreCache[inst] = a
+			return a
+		end
+		a = a.Parent
 	end
-	ignoredChars[m] = true
-	if not pcall(function() params:AddToFilter(m) end) then refreshFilter() end
+	ignoreCache[inst] = now
+	return nil
 end
 
--- raycast / spherecast that never stops on a character (it adds it to the ignore list and looks again)
+-- a hit on something that should be ignored: make sure it's filtered from now on, return true
+local function skipHit(inst)
+	local f = ignoredFolderOf(inst)
+	if f then
+		stats.ignoredHits += 1
+		ignoredFolders[f] = true
+		ignoredParts[inst] = true
+		pcall(function() params:AddToFilter({ f, inst }) end)
+		return true
+	end
+	local m = characterOf(inst)
+	if m then
+		if ignoredChars[m] then
+			ignoredParts[inst] = true
+			pcall(function() params:AddToFilter(inst) end)
+		else
+			ignoredChars[m] = true
+			pcall(function() params:AddToFilter(m) end)
+		end
+		return true
+	end
+	return false
+end
+
+-- raycast / spherecast that never stops on anything ignored (it filters it and looks again)
 local function cast(origin, dir)
-	for _ = 1, 4 do
+	for _ = 1, 8 do
 		local hit = workspace:Raycast(origin, dir, params)
 		if not hit then return nil end
-		local m = characterOf(hit.Instance)
-		if not m then return hit end
-		ignoreCharacter(m)
+		if not skipHit(hit.Instance) then return hit end
 	end
 	return nil
 end
 
 local function sphereCast(origin, radius, dir)
-	for _ = 1, 4 do
+	for _ = 1, 8 do
 		local hit = workspace:Spherecast(origin, radius, dir, params)
 		if not hit then return nil end
-		local m = characterOf(hit.Instance)
-		if not m then return hit end
-		ignoreCharacter(m)
+		if not skipHit(hit.Instance) then return hit end
 	end
 	return nil
 end
@@ -525,7 +625,7 @@ end
 -- one (at your lane distance from the wall there) you can reach in a straight line.
 local function bridgeAimPoint(center, feetY, tangent, rhat, dist, laneDist)
 	local maxIn = math.tan(math.rad(CONFIG.BRIDGE_MAX_ANGLE))
-	local radius = laneRadius(math.min(dist, laneDist))
+	local radius = laneRadius(math.min(dist, laneDist)) + CONFIG.BRIDGE_CLEARANCE
 	local s = CONFIG.BRIDGE_DISTANCE
 	while s >= CONFIG.BRIDGE_STEP do
 		local q = center + tangent * s
@@ -720,7 +820,13 @@ end
 local function decide(dt, now)
 	dbg.dist, dbg.away = nil, nil
 	local move, mag = getInput()
+	if move and prevMove then
+		local raw = math.clamp(signedAngle(prevMove, move) / math.max(dt, 1e-3), -10, 10)
+		inputYawRate += (raw - inputYawRate) * (1 - math.exp(-dt / 0.15))
+	end
+	prevMove = move
 	if not move then
+		inputYawRate = 0
 		if attached then releaseWall() end
 		attached = false
 		freeSide, stuckTime, stuckTries, escapeUntil = 0, 0, 0, 0
@@ -758,15 +864,20 @@ local function decide(dt, now)
 	else
 		lastWall = nil
 	end
-	local rhat, away = nil, 0
+	local rhat, away, follow = nil, 0, 0
 	if lastWall and dist <= CONFIG.STICK_DETECT_DISTANCE + detour then
 		local r = flat(center - lastWall.point)
 		if r.Magnitude > 1e-3 then
 			rhat = r.Unit -- from the wall toward you
 			away = move:Dot(rhat)
+			-- turning your camera toward the wall = you're going round it (even if a bit behind the curve)
+			local toward = (signedAngle(move, -rhat) >= 0) and 1 or -1
+			follow = math.clamp(inputYawRate * toward / math.rad(CONFIG.CURVE_TURN_RATE), 0, 1)
 		end
 	end
-	if not rhat or away > (attached and CONFIG.LEAVE_DOT or CONFIG.STICK_DOT) then
+	dbg.follow = follow
+	local extra = follow * CONFIG.CURVE_EXTRA
+	if not rhat or away > (attached and CONFIG.LEAVE_DOT + extra or CONFIG.STICK_DOT + extra) then
 		if attached then
 			releaseWall()
 			attached = false
@@ -776,7 +887,7 @@ local function decide(dt, now)
 	end
 	if not attached then
 		attached = true
-		event(string.format("on a wall %.1f away", dist))
+		event(string.format("on a wall %.1f away: %s", dist, lastWall.part:GetFullName()))
 	end
 	freeSide = 0
 
@@ -808,7 +919,7 @@ local function decide(dt, now)
 				side, sideTime = (tangent0:Dot(ahead) > 0) and 1 or -1, now
 				tangent = ahead
 				commit = { dir = ahead, input = move, untilT = now + CONFIG.COMMIT_TIME, corner = true }
-				event("CORNER: along the wall ahead")
+				event("CORNER: along the wall ahead: " .. front.Instance:GetFullName())
 			end
 			away = move:Dot(rhat)
 			stats.corners += 1
@@ -883,8 +994,8 @@ local function decide(dt, now)
 		mode = "corner"
 	end
 	-- steering away from the wall: hand control back to you gradually
-	if away > CONFIG.BLEND_FROM and dir.Magnitude > 1e-3 then
-		local w = math.clamp((away - CONFIG.BLEND_FROM) / (CONFIG.LEAVE_DOT - CONFIG.BLEND_FROM), 0, 1)
+	if away > CONFIG.BLEND_FROM + extra and dir.Magnitude > 1e-3 then
+		local w = math.clamp((away - CONFIG.BLEND_FROM - extra) / (CONFIG.LEAVE_DOT - CONFIG.BLEND_FROM), 0, 1)
 		dir = dir.Unit * (1 - w) + move * w
 	end
 	return mode, move, dir, mag
@@ -893,15 +1004,26 @@ end
 ------------------------------------------------------------------------
 -- STEERING + SHIFT LOCK BODY TURN
 ------------------------------------------------------------------------
-local function steer(dir, mag, dt)
+-- `lead`: on a curve the smoothing lags behind the turn and drifts you wide; turn ahead by that lag
+-- (only when hugging: the straight-line aims already point ahead)
+local function steer(dir, mag, dt, lead)
 	dir = flat(dir).Unit
+	if lastTarget then
+		local raw = math.clamp(signedAngle(lastTarget, dir) / math.max(dt, 1e-3), -8, 8)
+		targetRate += (raw - targetRate) * (1 - math.exp(-dt / 0.1))
+	end
+	lastTarget = dir
 	if smoothDir then
 		local b = smoothDir:Lerp(dir, 1 - math.exp(-dt / CONFIG.STEER_SMOOTHING))
 		if b.Magnitude > 1e-3 then dir = b.Unit end
 	end
 	smoothDir = dir
-	humanoid:Move(dir * mag, false)
-	return dir
+	local out = dir
+	if lead then
+		out = rotateFlat(dir, math.clamp(targetRate * CONFIG.STEER_SMOOTHING, -0.3, 0.3))
+	end
+	humanoid:Move(out * mag, false)
+	return out
 end
 
 -- Shift lock: your body faces the camera, so a correction would be a strafe. Turn the body by exactly
@@ -969,7 +1091,7 @@ local function setDebug(on)
 			hudGui.ResetOnSpawn = false
 			hudGui.DisplayOrder = 50
 			hudLabel = Instance.new("TextLabel")
-			hudLabel.Size = UDim2.fromOffset(470, 150)
+			hudLabel.Size = UDim2.fromOffset(560, 170)
 			hudLabel.Position = UDim2.new(0, 10, 1, -260)
 			hudLabel.BackgroundColor3 = Color3.new(0, 0, 0)
 			hudLabel.BackgroundTransparency = 0.35
@@ -1059,11 +1181,13 @@ local function hudText(now)
 	local lines = {
 		string.format("AutoWallStick %s  shift lock %s   F6 hide  F7 copy log  F8 lap",
 			enabled and "ON" or "OFF", isShiftLocked() and "yes" or "no"),
-		string.format("mode %-8s wall %s  away %s  detour %.1f", f.mode, fmt(f.dist, "%.2f"), fmt(f.away, "%+.2f"), detour),
+		string.format("mode %-8s wall %s  away %s  detour %.2f  round a curve %3d%%", f.mode, fmt(f.dist, "%.2f"),
+			fmt(f.away, "%+.2f"), detour, math.floor((dbg.follow or 0) * 100 + 0.5)),
 		string.format("speed %4.1f  steered %3d deg off your input   speed vs facing x%.3f",
 			f.speed, math.floor(f.dev + 0.5), f.tax),
 		string.format("escapes %d  detours %d  corners %d  backward frames %d  off your line %.1f studs",
 			stats.escapes, stats.detours, stats.corners, stats.backward, stats.offLine),
+		"on: " .. ((attached and lastWall and lastWall.part.Parent) and lastWall.part:GetFullName() or "-"),
 	}
 	if lap then
 		lines[#lines + 1] = string.format("lap %.2fs  %.1f studs  (running, F8 to stop)", now - lap.start, lap.dist)
@@ -1100,8 +1224,12 @@ local function dumpLog()
 			prevMode = e.mode
 		end
 	end
-	out[#out + 1] = string.format("totals: escapes %d, detours %d, corners %d, backward frames %d, off your line %.1f studs",
-		stats.escapes, stats.detours, stats.corners, stats.backward, stats.offLine)
+	out[#out + 1] = string.format("totals: escapes %d, detours %d, corners %d, backward frames %d, off your line %.1f studs,"
+		.. " ignored hits caught %d", stats.escapes, stats.detours, stats.corners, stats.backward, stats.offLine, stats.ignoredHits)
+	local folders = {}
+	for f in pairs(ignoredFolders) do folders[#folders + 1] = f:GetFullName() end
+	out[#out + 1] = "ignoring: " .. (#folders > 0 and table.concat(folders, ", ") or "(none found!)")
+		.. "  collision group: " .. tostring(params.CollisionGroup)
 	local text = table.concat(out, "\n")
 	print(text)
 	local clip = setclipboard or toclipboard
@@ -1156,9 +1284,10 @@ local function onStep(dt)
 
 	local applied = nil
 	if dir and flat(dir).Magnitude > 1e-3 then
-		applied = steer(dir, mag, dt)
+		applied = steer(dir, mag, dt, mode == "hug" or mode == "detour" or mode == "corner")
 	else
 		smoothDir = move -- you're steering yourself: the next correction starts from your direction
+		lastTarget, targetRate = nil, 0
 	end
 	turnBody(applied, move, shiftLocked)
 	record(now, dt, mode, move, applied)
@@ -1182,6 +1311,18 @@ local function onCharacterAdded(c)
 end
 if player.Character then task.spawn(onCharacterAdded, player.Character) end
 connections[#connections + 1] = player.CharacterAdded:Connect(onCharacterAdded)
+
+local nameSetAt = os.clock()
+connections[#connections + 1] = workspace.DescendantAdded:Connect(function(d)
+	if os.clock() - nameSetAt > 2 then -- picks up live config edits
+		nameSetAt = os.clock()
+		rebuildNameSet()
+	end
+	if nameSet[string.lower(d.Name)] and not ignoredFolders[d] then
+		ignoredFolders[d] = true
+		pcall(function() params:AddToFilter(d) end)
+	end
+end)
 
 connections[#connections + 1] = UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed or not running then return end
@@ -1234,5 +1375,5 @@ controller.Cleanup = cleanup
 controller.Stats = stats
 controller.DumpLog = dumpLog
 
-print("[AutoWallStick] running. Z = on/off, F6 = debug overlay, F7 = copy log, F8 = lap timer.")
+print("[AutoWallStick] running. Numpad 1 = on/off, F6 = debug overlay, F7 = copy log, F8 = lap timer.")
 end
