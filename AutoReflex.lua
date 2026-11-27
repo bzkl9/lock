@@ -11,7 +11,7 @@ do
 	local TARGET_NAMES = {
 		Guest1337 = true,
 		Shedletsky = true,
-		TwoTime = true,
+		TwoTime = false,
 		JaneDoe = true,
 		Chance = true,
 	}
