@@ -9,8 +9,8 @@ end
 
 -- LocalScript (StarterPlayer > StarterPlayerScripts)
 -- Lobby: show full billboard stats
--- Ingame: compact rank badge + colored down arrow with SurvivorWins inside
--- Lobby details within 60 studs; rank remains visible at longer distances
+-- Ingame: show ONLY a down arrow colored by playtime tier, with SurvivorWins inside
+-- Text only visible within 60 studs (lobby only)
 -- Kills last instance
 -- Only runs in placeId 18687417158
 
@@ -41,12 +41,10 @@ local DOUBLE_TAP_WINDOW = 0.30
 local OFFSET_Y_BILLBOARD = 10.2
 local OFFSET_Y_ARROW = 8
 
-local BASE_BB_WIDTH_PX  = 336
-local BASE_BB_HEIGHT_PX = 210
-local COMPACT_BB_HEIGHT_PX = 58
+local BASE_BB_WIDTH_PX  = 320
+local BASE_BB_HEIGHT_PX = 180
 
-local BASE_ARROW_WIDTH_PX = 164
-local BASE_ARROW_HEIGHT_PX = 126
+local BASE_ARROW_SIZE_PX = 150
 
 local REF_DISTANCE = 25
 local MIN_SCALE = 0.35
@@ -54,30 +52,66 @@ local MAX_SCALE = 1.00
 local USE_MAX_DISTANCE = true
 local MAX_DISTANCE = 700
 
-local INK = Color3.fromRGB(12, 16, 23)
-local WHITE = Color3.fromRGB(243, 247, 255)
-local MUTED = Color3.fromRGB(170, 184, 201)
-local KILLER_COLOR = Color3.fromRGB(255, 112, 123)
-local SURVIVOR_COLOR = Color3.fromRGB(109, 235, 165)
+local TITLE_TEXT_SIZE = 28
+local LINE_TEXT_SIZE = 27
+local PLAYTIME_TEXT_SIZE = 35
+local MIN_TEXT_SIZE = 10
 
--- Playtime ranks, not a measure of actual skill. Thresholds are unchanged.
-local function rank(minDays, maxDays, name, level, r, g, b)
-    local accent = Color3.fromRGB(r, g, b)
-    return {
-        minDays = minDays, maxDays = maxDays,
-        name = name, level = level, accent = accent,
-        bg = INK:Lerp(accent, 0.13),
-    }
-end
+local BG_TRANSPARENCY = 0.24
+local STROKE_TRANSPARENCY = 0.55
 
+--========================
+-- NEW PLAYTIME TIERS (revamped)
+-- Order now feels like "new -> experienced -> veteran -> elite"
+-- 0-3: gray, 4-7: green, 7-11: blue, 11-20: purple, 20+: white/gold-ish
+--========================
 local TIERS = {
-    rank(0, 4, "NEW", 1, 174, 188, 207),
-    rank(4, 7, "DEVELOPING", 2, 100, 240, 153),
-    rank(7, 11, "EXPERIENCED", 3, 89, 176, 255),
-    rank(11, 20, "VETERAN", 4, 197, 132, 255),
-    rank(20, math.huge, "ELITE", 5, 255, 209, 97),
+	{
+		minDays = 0,  maxDays = 4,
+		bg = Color3.fromRGB(28, 30, 36),        -- slate
+		text = Color3.fromRGB(245, 245, 245),   -- white
+		accentK = Color3.fromRGB(255, 90, 90),
+		accentS = Color3.fromRGB(120, 255, 140),
+		arrowText = Color3.fromRGB(255,255,255),
+		arrowStroke = Color3.fromRGB(0,0,0),
+	},
+	{
+		minDays = 4,  maxDays = 7,
+		bg = Color3.fromRGB(18, 70, 44),        -- green
+		text = Color3.fromRGB(245, 255, 245),
+		accentK = Color3.fromRGB(255, 120, 120),
+		accentS = Color3.fromRGB(170, 255, 190),
+		arrowText = Color3.fromRGB(255,255,255),
+		arrowStroke = Color3.fromRGB(0,0,0),
+	},
+	{
+		minDays = 7,  maxDays = 11,
+		bg = Color3.fromRGB(18, 52, 112),       -- blue
+		text = Color3.fromRGB(245, 248, 255),
+		accentK = Color3.fromRGB(255, 120, 120),
+		accentS = Color3.fromRGB(175, 255, 195),
+		arrowText = Color3.fromRGB(255,255,255),
+		arrowStroke = Color3.fromRGB(0,0,0),
+	},
+	{
+		minDays = 11, maxDays = 20,
+		bg = Color3.fromRGB(76, 33, 112),       -- purple
+		text = Color3.fromRGB(255, 245, 255),
+		accentK = Color3.fromRGB(255, 120, 120),
+		accentS = Color3.fromRGB(190, 255, 205),
+		arrowText = Color3.fromRGB(255,255,255),
+		arrowStroke = Color3.fromRGB(0,0,0),
+	},
+	{
+		minDays = 20, maxDays = math.huge,
+		bg = Color3.fromRGB(240, 236, 220),     -- warm white (still "white" tier)
+		text = Color3.fromRGB(20, 20, 20),      -- dark text
+		accentK = Color3.fromRGB(160, 0, 0),
+		accentS = Color3.fromRGB(0, 120, 55),
+		arrowText = Color3.fromRGB(20,20,20),
+		arrowStroke = Color3.fromRGB(255,255,255),
+	},
 }
-local UNKNOWN_TIER = rank(0, 0, "UNKNOWN", 0, 132, 147, 162)
 
 --========================
 -- KILL LAST
@@ -120,6 +154,7 @@ local function destroyDisplay(pp)
 	pp.bb = nil
 	pp.ui = nil
 	pp.adornee = nil
+	pp.humanoid = nil
 	pp.displayMode = nil
 end
 
@@ -236,205 +271,228 @@ local function withinRadius(pp, radius)
 	return false
 end
 
---========================
--- UI BUILDING BLOCKS
---========================
-local function rect(parent, name, x, y, w, h, color, transparency)
-    local f = Instance.new("Frame")
-    f.Name = name
-    f.Position = UDim2.fromOffset(x, y)
-    f.Size = UDim2.fromOffset(w, h)
-    f.BackgroundColor3 = color or INK
-    f.BackgroundTransparency = transparency or 0
-    f.BorderSizePixel = 0
-    f.Parent = parent
-    return f
+local function applyTextScale(ui, scale)
+	local function sized(base) return math.max(MIN_TEXT_SIZE, math.floor(base * scale + 0.5)) end
+	ui.kTitle.TextSize = sized(TITLE_TEXT_SIZE)
+	ui.sTitle.TextSize = sized(TITLE_TEXT_SIZE)
+	ui.kWins.TextSize  = sized(LINE_TEXT_SIZE)
+	ui.kLoss.TextSize  = sized(LINE_TEXT_SIZE)
+	ui.sWins.TextSize  = sized(LINE_TEXT_SIZE)
+	ui.sLoss.TextSize  = sized(LINE_TEXT_SIZE)
+	ui.playtime.TextSize = sized(PLAYTIME_TEXT_SIZE)
 end
 
-local function round(frame, radius)
-    local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, radius)
-    c.Parent = frame
-    return c
-end
-
-local function outline(frame, color, thickness, transparency)
-    local st = Instance.new("UIStroke")
-    st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-    st.Color = color
-    st.Thickness = thickness
-    st.Transparency = transparency or 0
-    st.Parent = frame
-    return st
-end
-
-local function label(parent, name, text, x, y, w, h, size, color, centered)
-    local l = Instance.new("TextLabel")
-    l.Name = name
-    l.BackgroundTransparency = 1
-    l.Position = UDim2.fromOffset(x, y)
-    l.Size = UDim2.fromOffset(w, h)
-    l.Font = Enum.Font.GothamBold
-    l.Text = text
-    l.TextColor3 = color
-    l.TextSize = size
-    l.TextXAlignment = centered and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left
-    l.TextYAlignment = Enum.TextYAlignment.Center
-    l.TextTruncate = Enum.TextTruncate.AtEnd
-    l.Parent = parent
-    return l
-end
-
-local function makeBoard(character, name, w, h, offset)
-    local adornee = character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart")
-    if not adornee then return nil, nil end
-    local bb = Instance.new("BillboardGui")
-    bb.Name = name
-    bb.Enabled = false
-    bb.AlwaysOnTop = true
-    bb.Adornee = adornee
-    bb.ResetOnSpawn = false
-    bb.Size = UDim2.fromOffset(w, h)
-    bb.StudsOffsetWorldSpace = Vector3.new(0, offset, 0)
-    if USE_MAX_DISTANCE then bb.MaxDistance = MAX_DISTANCE end
-    return bb, adornee
-end
-
-local function makePips(parent, x, y, width, height, gap)
-    local pips = {}
-    for i = 1, 5 do
-        local pip = rect(parent, "RankPip" .. i, x + (i - 1) * (width + gap), y, width, height, MUTED, 0.8)
-        round(pip, 2)
-        pips[i] = pip
-    end
-    return pips
-end
-
-local function colorPips(pips, tier)
-    for i, pip in ipairs(pips) do
-        pip.BackgroundColor3 = tier.accent
-        pip.BackgroundTransparency = i <= tier.level and 0 or 0.78
-    end
-end
-
-local function applyBillboardTheme(ui, tier)
-    if ui.currentTier == tier then return end
-    ui.currentTier = tier
-    ui.frame.BackgroundColor3 = tier.bg
-    ui.stroke.Color = tier.accent
-    ui.stroke.Thickness = tier.level == 5 and 3 or 2
-    ui.stripe.BackgroundColor3 = tier.accent
-    ui.rank.Text = tier.name
-    ui.rank.TextColor3 = tier.accent
-    ui.level.Text = tier.level > 0 and ("TIER " .. tier.level .. " / 5") or "NO DATA"
-    ui.level.TextColor3 = tier.accent
-    colorPips(ui.pips, tier)
+local function setTextVisible(ui, on)
+	for _, lbl in ipairs(ui.allLabels) do
+		lbl.Visible = on
+	end
 end
 
 --========================
--- UI: LOBBY EXPERIENCE CARD
+-- UI: BILLBOARD (Lobby)
 --========================
+local function makeLabel(parent, text, size, color, alignX, bold)
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Text = text or ""
+	lbl.Font = bold and Enum.Font.SourceSansBold or Enum.Font.SourceSans
+	lbl.TextSize = size
+	lbl.TextColor3 = color
+	lbl.TextStrokeTransparency = 0.65
+	lbl.TextXAlignment = alignX or Enum.TextXAlignment.Left
+	lbl.TextYAlignment = Enum.TextYAlignment.Top
+	lbl.TextWrapped = false
+	lbl.Parent = parent
+	return lbl
+end
+
 local function createBillboardUI(character, tier)
-    local bb, adornee = makeBoard(character, "StatShowerBillboard", BASE_BB_WIDTH_PX, BASE_BB_HEIGHT_PX, OFFSET_Y_BILLBOARD)
-    if not bb then return nil, nil end
+	local adornee = character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart")
+	if not adornee then
+		adornee = character:WaitForChild("Head", 2) or character:FindFirstChild("HumanoidRootPart")
+	end
+	if not adornee then return nil, nil end
 
-    local frame = rect(bb, "Card", 0, 0, BASE_BB_WIDTH_PX, BASE_BB_HEIGHT_PX, tier.bg, 0.06)
-    round(frame, 13)
-    local stroke = outline(frame, tier.accent, 2, 0.08)
-    local scale = Instance.new("UIScale")
-    scale.Parent = frame
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "StatShowerBillboard"
+	bb.Enabled = false
+	bb.AlwaysOnTop = true
+	bb.Adornee = adornee
+	bb.ResetOnSpawn = false
+	bb.Size = UDim2.new(0, BASE_BB_WIDTH_PX, 0, BASE_BB_HEIGHT_PX)
+	if USE_MAX_DISTANCE then bb.MaxDistance = MAX_DISTANCE end
 
-    local stripe = rect(frame, "RankStripe", 7, 9, 5, 40, tier.accent)
-    round(stripe, 3)
-    local rankLabel = label(frame, "ExperienceRank", tier.name, 22, 6, 218, 32, 26, tier.accent, false)
-    label(frame, "RankBasis", "PLAYTIME RANK", 23, 37, 205, 14, 11, MUTED, false)
-    local level = label(frame, "TierLevel", "", 243, 9, 80, 15, 12, tier.accent, true)
-    local pips = makePips(frame, 248, 31, 12, 13, 3)
+	pcall(function()
+		bb.StudsOffsetWorldSpace = Vector3.new(0, OFFSET_Y_BILLBOARD, 0)
+	end)
 
-    local details = rect(frame, "Details", 0, 58, BASE_BB_WIDTH_PX, BASE_BB_HEIGHT_PX - 58, INK, 1)
-    local function statPanel(name, x, color)
-        local panel = rect(details, name, x, 2, 152, 88, INK, 0.13)
-        round(panel, 9)
-        outline(panel, color, 1, 0.64)
-        label(panel, "Heading", name:upper(), 10, 5, 132, 19, 15, color, false)
-        local wins = label(panel, "Wins", "Wins: ?", 10, 27, 132, 24, 18, WHITE, false)
-        local losses = label(panel, "Losses", "Losses: ?", 10, 53, 132, 23, 17, MUTED, false)
-        return wins, losses
-    end
-    local kWins, kLoss = statPanel("Killer", 10, KILLER_COLOR)
-    local sWins, sLoss = statPanel("Survivor", 174, SURVIVOR_COLOR)
-    local footer = rect(details, "PlaytimePanel", 10, 100, 316, 43, INK, 0.16)
-    round(footer, 8)
-    label(footer, "PlaytimeHeading", "TIME PLAYED", 10, 3, 110, 35, 12, MUTED, false)
-    local playtime = label(footer, "PlaytimeValue", "?", 121, 3, 185, 35, 25, WHITE, true)
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(1, 0, 1, 0)
+	frame.BackgroundColor3 = tier.bg
+	frame.BackgroundTransparency = BG_TRANSPARENCY
+	frame.BorderSizePixel = 0
+	frame.Parent = bb
 
-    local ui = {
-        frame = frame, stroke = stroke, scale = scale, stripe = stripe,
-        rank = rankLabel, level = level, pips = pips, details = details,
-        kWins = kWins, kLoss = kLoss, sWins = sWins, sLoss = sLoss,
-        playtime = playtime,
-    }
-    applyBillboardTheme(ui, tier)
-    bb.Parent = character
-    return bb, {adornee = adornee, ui = ui}
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 14)
+	corner.Parent = frame
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 2
+	stroke.Transparency = STROKE_TRANSPARENCY
+	stroke.Color = (tier.text == Color3.fromRGB(20,20,20)) and Color3.fromRGB(0,0,0) or Color3.fromRGB(255,255,255)
+	stroke.Parent = frame
+
+	local colPad, topPad = 14, 10
+	local playH, playBottomPad = 60, 8
+
+	local cols = Instance.new("Frame")
+	cols.BackgroundTransparency = 1
+	cols.Position = UDim2.new(0, colPad, 0, topPad)
+	cols.Size = UDim2.new(1, -colPad*2, 1, -(topPad + playH + playBottomPad))
+	cols.Parent = frame
+
+	local left = Instance.new("Frame")
+	left.BackgroundTransparency = 1
+	left.Size = UDim2.new(0.5, -10, 1, 0)
+	left.Parent = cols
+
+	local right = Instance.new("Frame")
+	right.BackgroundTransparency = 1
+	right.Position = UDim2.new(0.5, 10, 0, 0)
+	right.Size = UDim2.new(0.5, -10, 1, 0)
+	right.Parent = cols
+
+	local kTitle = makeLabel(left, "Killer:", TITLE_TEXT_SIZE, tier.accentK, Enum.TextXAlignment.Left, true)
+	kTitle.Position = UDim2.new(0, 0, 0, 0)
+	kTitle.Size = UDim2.new(1, 0, 0, TITLE_TEXT_SIZE + 6)
+
+	local kWins = makeLabel(left, "Wins: ?", LINE_TEXT_SIZE, tier.text, Enum.TextXAlignment.Left, true)
+	kWins.Position = UDim2.new(0, 0, 0, TITLE_TEXT_SIZE + 10)
+	kWins.Size = UDim2.new(1, 0, 0, LINE_TEXT_SIZE + 6)
+
+	local kLoss = makeLabel(left, "Losses: ?", LINE_TEXT_SIZE, tier.text, Enum.TextXAlignment.Left, true)
+	kLoss.Position = UDim2.new(0, 0, 0, TITLE_TEXT_SIZE + LINE_TEXT_SIZE + 18)
+	kLoss.Size = UDim2.new(1, 0, 0, LINE_TEXT_SIZE + 6)
+
+	local sTitle = makeLabel(right, "Survivor:", TITLE_TEXT_SIZE, tier.accentS, Enum.TextXAlignment.Left, true)
+	sTitle.Position = UDim2.new(0, 0, 0, 0)
+	sTitle.Size = UDim2.new(1, 0, 0, TITLE_TEXT_SIZE + 6)
+
+	local sWins = makeLabel(right, "Wins: ?", LINE_TEXT_SIZE, tier.text, Enum.TextXAlignment.Left, true)
+	sWins.Position = UDim2.new(0, 0, 0, TITLE_TEXT_SIZE + 10)
+	sWins.Size = UDim2.new(1, 0, 0, LINE_TEXT_SIZE + 6)
+
+	local sLoss = makeLabel(right, "Losses: ?", LINE_TEXT_SIZE, tier.text, Enum.TextXAlignment.Left, true)
+	sLoss.Position = UDim2.new(0, 0, 0, TITLE_TEXT_SIZE + LINE_TEXT_SIZE + 18)
+	sLoss.Size = UDim2.new(1, 0, 0, LINE_TEXT_SIZE + 6)
+
+	local playtime = makeLabel(frame, "TimePlayed : ?", PLAYTIME_TEXT_SIZE, tier.text, Enum.TextXAlignment.Center, true)
+	playtime.AnchorPoint = Vector2.new(0.5, 1)
+	playtime.Position = UDim2.new(0.5, 0, 1, -playBottomPad)
+	playtime.Size = UDim2.new(1, -20, 0, playH)
+	playtime.TextYAlignment = Enum.TextYAlignment.Center
+
+	bb.Parent = character
+
+	local ui = {
+		frame = frame,
+		stroke = stroke,
+		kTitle = kTitle, kWins = kWins, kLoss = kLoss,
+		sTitle = sTitle, sWins = sWins, sLoss = sLoss,
+		playtime = playtime,
+		allLabels = {kTitle,kWins,kLoss,sTitle,sWins,sLoss,playtime},
+	}
+	return bb, {adornee = adornee, ui = ui}
 end
 
 --========================
--- UI: INGAME RANK MARKER
+-- UI: ARROW (Ingame)
 --========================
-local function applyArrowTheme(ui, tier)
-    if ui.currentTier == tier then return end
-    ui.currentTier = tier
-    ui.badge.BackgroundColor3 = tier.bg
-    ui.stroke.Color = tier.accent
-    ui.stroke.Thickness = tier.level == 5 and 3 or 2
-    ui.rank.Text = tier.name
-    ui.rank.TextColor3 = tier.accent
-    ui.arrow.TextColor3 = tier.accent
-    colorPips(ui.pips, tier)
-end
-
 local function createArrowUI(character, tier)
-    local bb, adornee = makeBoard(character, "StatShowerArrow", BASE_ARROW_WIDTH_PX, BASE_ARROW_HEIGHT_PX, OFFSET_Y_ARROW)
-    if not bb then return nil, nil end
+	local adornee = character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart")
+	if not adornee then
+		adornee = character:WaitForChild("Head", 2) or character:FindFirstChild("HumanoidRootPart")
+	end
+	if not adornee then return nil, nil end
 
-    local holder = rect(bb, "Marker", 0, 0, BASE_ARROW_WIDTH_PX, BASE_ARROW_HEIGHT_PX, INK, 1)
-    local scale = Instance.new("UIScale")
-    scale.Parent = holder
-    local badge = rect(holder, "RankBadge", 1, 2, 162, 33, tier.bg, 0.04)
-    round(badge, 8)
-    local stroke = outline(badge, tier.accent, 2, 0.06)
-    local rankLabel = label(badge, "Rank", tier.name, 3, 0, 156, 21, 17, tier.accent, true)
-    local pips = makePips(badge, 50, 24, 10, 5, 3)
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "StatShowerArrow"
+	bb.Enabled = false
+	bb.AlwaysOnTop = true
+	bb.Adornee = adornee
+	bb.ResetOnSpawn = false
+	bb.Size = UDim2.new(0, BASE_ARROW_SIZE_PX, 0, BASE_ARROW_SIZE_PX)
+	if USE_MAX_DISTANCE then bb.MaxDistance = MAX_DISTANCE end
 
-    -- The win count remains inside the down arrow.
-    local arrow = label(holder, "DownArrow", "▼", 28, 32, 108, 94, 88, tier.accent, true)
-    arrow.Font = Enum.Font.SourceSansBold
-    arrow.TextStrokeColor3 = INK
-    arrow.TextStrokeTransparency = 0.12
-    local num = label(holder, "SurvivorWins", "?", 49, 54, 66, 32, 22, INK, true)
-    num.ZIndex = 2
-    num.TextScaled = true
-    local limit = Instance.new("UITextSizeConstraint")
-    limit.MaxTextSize = 24
-    limit.MinTextSize = 8
-    limit.Parent = num
+	pcall(function()
+		bb.StudsOffsetWorldSpace = Vector3.new(0, OFFSET_Y_ARROW, 0)
+	end)
 
-    local ui = {adornee = adornee, scale = scale, badge = badge, stroke = stroke,
-        rank = rankLabel, pips = pips, arrow = arrow, num = num}
-    applyArrowTheme(ui, tier)
-    bb.Parent = character
-    return bb, ui
+	local holder = Instance.new("Frame")
+	holder.BackgroundTransparency = 1
+	holder.Size = UDim2.new(1,0,1,0)
+	holder.Parent = bb
+
+	-- Arrow glyph (down)
+	local arrow = Instance.new("TextLabel")
+	arrow.BackgroundTransparency = 1
+	arrow.Size = UDim2.new(1,0,1,0)
+	arrow.Font = Enum.Font.SourceSansBold
+	arrow.TextScaled = true
+	arrow.Text = "▼"
+	arrow.TextColor3 = tier.bg -- arrow color == tier color
+	arrow.TextStrokeTransparency = 0.25
+	arrow.TextStrokeColor3 = tier.arrowStroke
+	arrow.Parent = holder
+
+	-- Number centered in the arrow
+	local num = Instance.new("TextLabel")
+	num.BackgroundTransparency = 1
+	num.AnchorPoint = Vector2.new(0.5, 0.5)
+	num.Position = UDim2.new(0.5, 0, 0.55, 0)
+	num.Size = UDim2.new(0.55, 0, 0.45, 0)
+	num.Font = Enum.Font.SourceSansBold
+	num.TextScaled = true
+	num.Text = "?"
+	num.TextColor3 = tier.arrowText
+	num.TextStrokeTransparency = 0.4
+	num.TextStrokeColor3 = tier.arrowStroke
+	num.Parent = holder
+
+	bb.Parent = character
+
+	return bb, {
+		adornee = adornee,
+		arrow = arrow,
+		num = num,
+	}
 end
 
 --========================
 -- DISPLAY BUILD/SWITCH
 --========================
 local function getTierFromTimePlayedSeconds(tPlayed)
-    local seconds = tonumber(tPlayed)
-    if seconds == nil or seconds < 0 then return UNKNOWN_TIER, 0 end
-    local d = math.floor(seconds / 86400)
-    return tierForDays(d), d
+	local d = 0
+	if tPlayed ~= nil then
+		d = math.floor((tonumber(tPlayed) or 0) / 86400)
+	end
+	return tierForDays(d), d
+end
+
+local function applyBillboardTheme(ui, tier)
+	ui.frame.BackgroundColor3 = tier.bg
+	ui.kTitle.TextColor3 = tier.accentK
+	ui.sTitle.TextColor3 = tier.accentS
+
+	ui.kWins.TextColor3 = tier.text
+	ui.kLoss.TextColor3 = tier.text
+	ui.sWins.TextColor3 = tier.text
+	ui.sLoss.TextColor3 = tier.text
+	ui.playtime.TextColor3 = tier.text
+
+	ui.stroke.Color = (tier.text == Color3.fromRGB(20,20,20)) and Color3.fromRGB(0,0,0) or Color3.fromRGB(255,255,255)
+	ui.stroke.Transparency = STROKE_TRANSPARENCY
 end
 
 local function ensureModeDisplay(plr, pp)
@@ -444,8 +502,7 @@ local function ensureModeDisplay(plr, pp)
 	end
 
 	-- Detect dead in a robust way
-	local humanoid = plr.Character:FindFirstChildOfClass("Humanoid")
-	if humanoid and humanoid.Health <= 0 then
+	if pp.humanoid and (pp.humanoid.Health <= 0) then
 		destroyDisplay(pp)
 		return
 	end
@@ -459,7 +516,7 @@ local function ensureModeDisplay(plr, pp)
 			local bb, data = createBillboardUI(plr.Character, tier)
 			if not bb or not data then return end
 			pp.bb = bb
-			pp.bb.Enabled = false
+			pp.bb.Enabled = ctrl.visible
 			pp.adornee = data.adornee
 			pp.ui = data.ui
 			pp.displayMode = "BILLBOARD"
@@ -476,14 +533,17 @@ local function ensureModeDisplay(plr, pp)
 			local bb, data = createArrowUI(plr.Character, tier)
 			if not bb or not data then return end
 			pp.bb = bb
-			pp.bb.Enabled = false
+			pp.bb.Enabled = ctrl.visible
 			pp.adornee = data.adornee
 			pp.ui = data
 			pp.displayMode = "ARROW"
 		else
 			-- refresh arrow color live
 			if pp.ui and pp.ui.arrow then
-				applyArrowTheme(pp.ui, tier)
+				pp.ui.arrow.TextColor3 = tier.bg
+				pp.ui.num.TextColor3 = tier.arrowText
+				pp.ui.arrow.TextStrokeColor3 = tier.arrowStroke
+				pp.ui.num.TextStrokeColor3 = tier.arrowStroke
 			end
 		end
 
@@ -509,9 +569,9 @@ local function updateBillboardText(plr, pp)
 
 	if t ~= nil then
 		local d,h,m,s = secondsToDHMS(t)
-		pp.ui.playtime.Text = formatDHMS(d,h,m,s)
+		pp.ui.playtime.Text = "TimePlayed : " .. formatDHMS(d,h,m,s)
 	else
-		pp.ui.playtime.Text = "?"
+		pp.ui.playtime.Text = "TimePlayed : ?"
 	end
 
 	-- tier refresh (also affects colors)
@@ -541,18 +601,19 @@ local function applyVisualScaling(plr, pp)
 
 	local sc = scaleFromDistance(dist)
 
-    if not pp.ui then return end
-    pp.ui.scale.Scale = sc
-    if pp.displayMode == "BILLBOARD" then
-        -- Collapse distant lobby cards to a compact rank-only header.
-        local showDetails = withinRadius(pp, TEXT_SHOW_RADIUS)
-        local height = showDetails and BASE_BB_HEIGHT_PX or COMPACT_BB_HEIGHT_PX
-        pp.ui.details.Visible = showDetails
-        pp.ui.frame.Size = UDim2.fromOffset(BASE_BB_WIDTH_PX, height)
-        pp.bb.Size = UDim2.fromOffset(math.floor(BASE_BB_WIDTH_PX * sc + 0.5), math.floor(height * sc + 0.5))
-    else
-        pp.bb.Size = UDim2.fromOffset(math.floor(BASE_ARROW_WIDTH_PX * sc + 0.5), math.floor(BASE_ARROW_HEIGHT_PX * sc + 0.5))
-    end
+	if pp.displayMode == "BILLBOARD" then
+		pp.bb.Size = UDim2.new(0, math.floor(BASE_BB_WIDTH_PX * sc + 0.5), 0, math.floor(BASE_BB_HEIGHT_PX * sc + 0.5))
+		if pp.ui then
+			applyTextScale(pp.ui, sc)
+
+			-- Lobby-only: show text only when within radius; otherwise background-only
+			local showText = withinRadius(pp, TEXT_SHOW_RADIUS)
+			setTextVisible(pp.ui, showText)
+		end
+	else
+		-- Arrow
+		pp.bb.Size = UDim2.new(0, math.floor(BASE_ARROW_SIZE_PX * sc + 0.5), 0, math.floor(BASE_ARROW_SIZE_PX * sc + 0.5))
+	end
 end
 
 --========================
@@ -571,7 +632,7 @@ local function hookHumanoidDeath(plr, pp, character)
 		-- wait a moment for humanoid, but don't hard-freeze the script
 		task.spawn(function()
 			local h = character:WaitForChild("Humanoid", 4)
-			if h and h:IsA("Humanoid") and ctrl.running and plr.Character == character and ctrl.perPlayer[plr] == pp then
+			if h and h:IsA("Humanoid") and ctrl.running then
 				hookHumanoidDeath(plr, pp, character)
 			end
 		end)
@@ -661,12 +722,12 @@ connect(Players.PlayerRemoving, removePlayer)
 local function refreshVisibility()
     ctrl.visible = ctrl.tabHeld or ctrl.pinned
     for plr, pp in pairs(ctrl.perPlayer) do
-        if ctrl.visible then
-            ensureModeDisplay(plr, pp)
-            updateBillboardText(plr, pp)
-            applyVisualScaling(plr, pp)
-        elseif pp.bb then
-            pp.bb.Enabled = false
+        if pp.bb then
+            if ctrl.visible then
+                applyVisualScaling(plr, pp)
+            else
+                pp.bb.Enabled = false
+            end
         end
     end
 end
@@ -724,7 +785,8 @@ connect(RunService.Heartbeat, function(dt)
 	if ctrl.accumVisual >= UPDATE_VISUALS_INTERVAL then
 		ctrl.accumVisual = 0
 		for plr, pp in pairs(ctrl.perPlayer) do
-			if ctrl.visible then
+			if pp.bb then
+				-- keep display up to date for current mode/tier
 				ensureModeDisplay(plr, pp)
 				applyVisualScaling(plr, pp)
 			end
@@ -746,4 +808,4 @@ connect(RunService.Heartbeat, function(dt)
 	end
 end)
 
-print("[StatShower] Loaded. Hold Tab to show; double-tap Tab to pin/unpin. Lobby=billboard, Ingame=arrow(SurvivorWins). Experience ranks redesigned.")
+print("[StatShower] Loaded. Hold Tab to show; double-tap Tab to pin/unpin. Lobby=billboard, Ingame=arrow(SurvivorWins). Tiers revamped.")
