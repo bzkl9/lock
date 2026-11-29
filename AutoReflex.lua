@@ -39,6 +39,11 @@ do
 	local DODGE_GROUND_STICK_SPEED = 1.5
 	local DODGE_MAX_VERTICAL_SPEED = 18
 
+	-- TwoTime rear-only auto-look (full cone width).
+	local TWOTIME_REAR_RANGE = 20
+	local TWOTIME_REAR_CONE_DEGREES = 110
+	local TWOTIME_REAR_MAX_HEIGHT = 5
+
 	local TWOTIME_TURN_MIN_OFFSET_DEGREES = 8
 	local TWOTIME_TURN_MAX_OFFSET_DEGREES = 20
 	local TWOTIME_TURN_HOLD = 0.5
@@ -1063,9 +1068,28 @@ do
 			return
 		end
 
-		local dist = (hrp.Position - sPos).Magnitude
-		if dist > getTriggerRangeForSurvivor(survivor.Name) then
-			dbg("TwoTime turn skipped: out of range", dist)
+		local delta = sPos - hrp.Position
+		local dist = delta.Magnitude
+		if dist > TWOTIME_REAR_RANGE or math.abs(delta.Y) > TWOTIME_REAR_MAX_HEIGHT then
+			dbg("TwoTime turn skipped: outside rear proximity", dist)
+			return
+		end
+
+		local rear = getHorizontalUnit(-hrp.CFrame.LookVector)
+		local targetDir = getHorizontalUnit(delta)
+		if not rear or not targetDir then
+			return
+		end
+
+		local minDot = math.cos(math.rad(TWOTIME_REAR_CONE_DEGREES * 0.5))
+		if rear:Dot(targetDir) < minDot then
+			dbg("TwoTime turn skipped: outside rear cone")
+			return
+		end
+
+		local blocked, blockedName = isNoDodgeBlocked()
+		if blocked then
+			dbg("TwoTime turn blocked by", blockedName)
 			return
 		end
 
