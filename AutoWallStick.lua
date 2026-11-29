@@ -103,7 +103,6 @@ local CONFIG = {
 	CURVE_TURN_RATE = 90,          -- turning your camera toward the wall this fast (deg/s) = you're going round it...
 	CURVE_EXTRA = 0.35,            -- ...so it forgives this much more "steering away" (camera behind the curve)
 	HEAD_ON_DOT = 0.35,            -- less "along" than this = you're pushing into the wall (keeps its side)
-	END_PASS_RANGE = 8,            -- near a head-on wall, check this far sideways for a way past; 0 disables
 	SIDE_MEMORY = 0.6,             -- seconds a picked side is kept while you push into the wall
 	HUG_LOOKAHEAD = 1.6,           -- forward distance over which to correct a straight-wall gap
 	STEER_SMOOTHING = 0.04,        -- seconds (on curves it leads by this much, so it doesn't drift wide)
@@ -194,7 +193,6 @@ local commit = nil              -- { dir, input, untilT }: the way out of a corn
 local bridgeAim, tracePart, traceDirection = nil, nil, nil
 local cornerCut, nextCutProbe = nil, 0
 local intentTangent, intentInput
-local endPass, nextEndProbe = nil, 0
 local freeSide, freeUntil, freeMove = 0, 0, nil
 local stuckTime, stuckTries, freeTime = 0, 0, 0
 local escapeDir, escapeUntil, escapeStart, escapeGoal, escapeInput, escapeEarlyOk = nil, 0, 0, nil, nil, false
@@ -671,7 +669,6 @@ local function releaseWall()
 	detour, returnTimer, bridgeAim, commit = 0, 0, nil, nil
 	cornerCut, nextCutProbe = nil, 0
 	intentTangent, intentInput = nil, nil
-	endPass, nextEndProbe = nil, 0
 	tracePart, traceDirection, dbg.trace = nil, nil, nil
 	dbg.nodes = nil
 end
@@ -828,74 +825,6 @@ local function planWallLine(center, feetY, tangent, normal, dist, move, now)
 	return nil, straight
 end
 
-
--- Test an actual passage through the wall's plane. A tangent can look open
--- on both sides of a solid wall even when only one side leads past its end.
-local function forwardPassClear(from, feetY, move, normal, depth, radius)
-	local reach = (depth + CONFIG.STICK_DETECT_DISTANCE + radius) / math.max(0.5, -move:Dot(normal))
-	if reach <= 0 then return true end
-	local delta = move * reach
-	-- A center ray also detects a wall when the starting sphere touches it.
-	local origin = Vector3.new(from.X, feetY + CONFIG.WALL_LOW, from.Z)
-	return not cast(origin, delta) and not bodyCast(from, feetY, delta, radius) and cutHasFloor(from, feetY, delta)
-end
-
-local function planEndPass(center, feetY, move, tangent, along, normal, dist)
-	local radius = CONFIG.BODY_RADIUS
-	local drift = flat(hrp.AssemblyLinearVelocity):Dot(tangent)
-	local preferred = side or 1
-	if math.abs(along) > 0.03 then
-		preferred = along > 0 and 1 or -1
-	elseif math.abs(drift) > 1 then
-		preferred = drift > 0 and 1 or -1
-	end
-	local function candidate(offset)
-		local delta = tangent * offset
-		if not forwardPassClear(center + delta, feetY, move, normal, dist, radius) then return end
-		if offset ~= 0 and (bodyCast(center, feetY, delta, laneRadius(dist)) or not cutHasFloor(center, feetY, delta)) then return end
-		return { start = center, offset = offset, tangent = tangent, normal = normal, depth = dist, input = move }
-	end
-	local direct = candidate(0)
-	if direct then return direct end
-	local range = math.clamp(CONFIG.END_PASS_RANGE, 0, 16)
-	for i = 1, math.ceil(range) do
-		local offset = preferred * math.min(i, range)
-		local pass = candidate(offset)
-		if pass then return pass end
-		-- A small but deliberate lean rules out a shortcut in the opposite direction.
-		if math.abs(along) < 0.08 then
-			pass = candidate(-offset)
-			if pass then return pass end
-		end
-	end
-end
-
-local function followEndPass(c, center, feetY, move, now)
-	local travel = flat(center - c.start)
-	local depth = c.depth + travel:Dot(c.normal)
-	local along = move:Dot(c.tangent)
-	if CONFIG.END_PASS_RANGE <= 0 or move:Dot(c.input) < CONFIG.COMMIT_TURN
-		or math.abs(along) >= CONFIG.HEAD_ON_DOT or (along * c.offset < 0 and math.abs(along) >= 0.08)
-		or depth < -CONFIG.STICK_DETECT_DISTANCE or humanoid.FloorMaterial == Enum.Material.Air then return end
-	local clear = forwardPassClear(center, feetY, move, c.normal, depth, CONFIG.BODY_RADIUS)
-	if clear then
-		if not c.through then
-			c.through, c.best, c.progressAt = true, nil, now
-			event("END PASS: forward input clear")
-		end
-	elseif c.through or c.offset == 0 then
-		return
-	end
-	local sign = c.offset >= 0 and 1 or -1
-	local remaining = c.through and depth or (c.offset - travel:Dot(c.tangent)) * sign
-	if not c.best or remaining < c.best - 0.05 then c.best, c.progressAt = remaining, now end
-	if now - c.progressAt > 0.4 then return end
-	if c.through then return move end
-	if remaining <= 0 then return end
-	local heading = c.tangent * sign
-	local delta = heading * remaining
-	if not bodyCast(center, feetY, delta, laneRadius(depth)) and cutHasFloor(center, feetY, delta) then return heading end
-end
 
 -- Which way along the wall (+1/-1 along tangent0)
 local function pickSide(center, feetY, tangent0, along0, move, now)
@@ -1069,19 +998,13 @@ local function decide(dt, now)
 	prevMove = move
 	if not move then
 		inputYawRate = 0
-		if attached or endPass then releaseWall() end
+		if attached then releaseWall() end
 		attached = false
 		freeSide, stuckTime, stuckTries, escapeUntil = 0, 0, 0, 0
 		return "idle", nil, nil, 0
 	end
 	local center = hrp.Position
 	local feetY = getFeetY()
-
-	if endPass then
-		local heading = followEndPass(endPass, center, feetY, move, now)
-		if heading then return "endpass", move, heading, mag end
-		endPass, nextEndProbe = nil, now + 0.12
-	end
 
 	-- Compare world-space player input to the accepted direction of travel.
 	-- Remember the input that chose the side even during a gradual camera sweep.
@@ -1202,21 +1125,6 @@ local function decide(dt, now)
 
 	local tangent0 = Vector3.new(-rhat.Z, 0, rhat.X)
 	local along0 = move:Dot(tangent0)
-	if hit and CONFIG.END_PASS_RANGE > 0 and math.abs(along0) < CONFIG.HEAD_ON_DOT and away < -0.8
-		and detour == 0 and now >= nextEndProbe and humanoid.FloorMaterial ~= Enum.Material.Air then
-		nextEndProbe = now + 0.08
-		local pass = planEndPass(center, feetY, move, tangent0, along0, rhat, dist)
-		if pass then
-			local heading = followEndPass(pass, center, feetY, move, now)
-			if heading then
-				releaseWall()
-				endPass, side, wallLockUntil, stuckTime = pass, nil, 0, 0
-				lastWall, attached = nil, false
-				event(string.format("END PASS: opening %.1f studs sideways", math.abs(pass.offset)))
-				return "endpass", move, heading, mag
-			end
-		end
-	end
 	local tangent = tangent0 * pickSide(center, feetY, tangent0, along0, move, now)
 	if not intentTangent or intentTangent:Dot(tangent) < 0.9 or move:Dot(tangent) > 0.25 then
 		intentInput = move
@@ -1654,13 +1562,13 @@ local function onStep(dt)
 	if enabled and not (CONFIG.SHIFTLOCK_DISABLES and shiftLocked) then
 		mode, move, dir, mag = decide(dt, now)
 	else
-		if attached or endPass then releaseWall() end
+		if attached then releaseWall() end
 		attached, lastWall = false, nil
 		move = getInput()
 	end
 
 	local applied = nil
-	if mode == "cut" or mode == "endpass" then
+	if mode == "cut" then
 		-- The clearance check is for this exact segment. Start on its heading immediately.
 		applied = unitFlat(dir)
 		smoothDir, lastTarget, targetRate = applied, nil, 0
