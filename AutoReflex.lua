@@ -12,7 +12,7 @@ do
 		Guest1337 = true,
 		Shedletsky = true,
 		TwoTime = false,
-		JaneDoe = true,
+		JaneDoe = false,
 		Chance = true,
 	}
 
