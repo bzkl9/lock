@@ -6,11 +6,7 @@
 
 	ALONG WALLS
 	  * Get within STICK_DETECT_DISTANCE of a wall while moving along it and it pulls you in to
-	    DESIRED_WALL_DISTANCE. It traces nearby collision faces in travel order, up to BRIDGE_DISTANCE
-	    along the structure, then looks for a clear diagonal to a later face.
-	  * Inside corners: it aims diagonally for a checked point on the outgoing wall, up to
-	    CORNER_CUT_LEAD studs past the bend. F6 draws the cut in yellow. Running straight
-	    into a corner it commits to one way out: along the wall you're facing more, away from the corner.
+	    DESIRED_WALL_DISTANCE while moving along the current wall.
 	  * Pushing straight into a wall: it keeps the way it picked (no left/right flicker), and if it has none
 	    yet it takes whichever side is open.
 	  * Steering away from the wall it eases off, and lets go past LEAVE_DOT.
@@ -20,9 +16,8 @@
 	    your line steps out just far enough, just before you reach it, then back in once you're past.
 	  * Away from walls: something small right in front of you: it steps you round its nearer end.
 
-	STUCK (holding a key but not moving, on the ground, at normal speed)
-	  * Goes the open way that's the smallest turn from where you were heading. Only backs out if there's
-	    no other way; still stuck, it jumps.
+	STUCK
+	  * Holds the current heading for a short recovery, widens the wall lane and jumps on repeated stalls.
 
 	SHIFT LOCK: your body faces the camera, so every correction would be a strafe (slower). With
 	SHIFTLOCK_TURN_BODY it turns your body by just the script's correction while it steers, so its
@@ -109,20 +104,6 @@ local CONFIG = {
 	GRACE_KEEP_SECONDS = 0.12,     -- keep the last wall this long if it's briefly not seen
 	SWITCH_MARGIN = 0.5,           -- another wall must be this much closer to switch to it
 
-	-- inside corners
-	CORNER_TURN = true,            -- turn along a wall ahead before you reach it
-	CORNER_CUT_LEAD = 220,         -- maximum approach or exit along a connected contour; 0 disables cuts
-	CORNER_EARLY = 0.6,            -- the turn starts this much before you're at DESIRED distance from it
-	COMMIT_TIME = 5,               -- the way it picked out of a corner is kept (up to this long) until you turn your camera
-	COMMIT_TURN = 0.95,            -- "turned your camera" = your direction changed more than ~18 degrees
-
-	-- shortest line along the wall (straight across recesses / the dent of an L, tight round curves)
-	BRIDGE = true,
-	BRIDGE_DISTANCE = 256,         -- total trace length along the connected structure, in studs
-	BRIDGE_STEP = 2,
-	BRIDGE_MAX_ANGLE = 40,         -- never aims more than this many degrees in toward the wall
-	BRIDGE_CLEARANCE = 0.1,        -- straight lines past curves/corners keep at least this gap
-
 	-- small obstacles
 	AVOID = true,                  -- along walls
 	FREE_AVOID = true,             -- away from walls (step round small things in front of you)
@@ -187,11 +168,8 @@ local lastWall = nil            -- { point, part, normal, seen }
 local attached = false
 local smoothDir = nil
 local detour, returnTimer, lastAvoidCheck = 0, 0, 0
-local holdLaneUntil, wallLockUntil = 0, 0
+local holdLaneUntil = 0
 local side, sideTime = nil, 0   -- which way along the wall (+1/-1 relative to the wall's tangent)
-local commit = nil              -- { dir, input, untilT }: the way out of a corner / an escape
-local bridgeAim, tracePart, traceDirection = nil, nil, nil
-local cornerCut, nextCutProbe = nil, 0
 local intentTangent, intentInput
 local freeSide, freeUntil, freeMove = 0, 0, nil
 local stuckTime, stuckTries, freeTime = 0, 0, 0
@@ -539,12 +517,9 @@ local function wallFrom(origin, feetY, dir, range)
 	return low, d
 end
 
--- the wall you're on: same part (and, right after turning a corner, the same face)
+-- Keep the currently followed part when walls are close together.
 local function onSameWall(hit)
-	if not lastWall or hit.Instance ~= lastWall.part then return false end
-	if os.clock() >= wallLockUntil then return true end
-	local n = unitFlat(hit.Normal)
-	return n.Magnitude < 0.5 or lastWall.normal.Magnitude < 0.5 or n:Dot(lastWall.normal) > 0.7
+	return lastWall and hit.Instance == lastWall.part
 end
 
 local function findWall(center, feetY, extraRange, lockToLast)
@@ -666,180 +641,12 @@ end
 -- SIDES, CORNERS, STUCK
 ------------------------------------------------------------------------
 local function releaseWall()
-	detour, returnTimer, bridgeAim, commit = 0, 0, nil, nil
-	cornerCut, nextCutProbe = nil, 0
+	detour, returnTimer = 0, 0
 	intentTangent, intentInput = nil, nil
-	tracePart, traceDirection, dbg.trace = nil, nil, nil
-	dbg.nodes = nil
 end
-
--- A cut crosses open floor between two offset wall lines. Both legs of the L
--- must exist, and the destination must still be on the outgoing face.
-local function cutExitFace(target, feetY, normal, lane)
-	local hit, d = wallFrom(target, feetY, -normal, lane + 0.25)
-	if hit and math.abs(d - lane) <= 0.2 and unitFlat(hit.Normal):Dot(normal) > 0.95 then
-		return hit
-	end
-end
-
-local function cutHasFloor(center, feetY, delta)
-	local samples = math.max(1, math.ceil(delta.Magnitude / 1.0))
-	for i = 1, samples do
-		local p = center + delta * (i / samples)
-		local step = CONFIG.STEP_UP + 0.1
-		local ground = cast(Vector3.new(p.X, feetY + step, p.Z), Vector3.new(0, -2 * step, 0))
-		if not ground or isSteep(ground) then return false end
-	end
-	return true
-end
-
--- March on the collision surface, close enough that a probe cannot reach across
--- a corridor. The tangent orientation keeps the wall on the player's chosen side.
-local TRACE_SKIN = 0.12
-local SEAM = 0.08
-local function traceWall(center, feetY, tangent, normal)
-	local hand = Vector3.new(-normal.Z, 0, normal.X):Dot(tangent) >= 0 and 1 or -1
-	local p = flat(lastWall.point) + Vector3.new(0, center.Y, 0)
-	local start, startT = p, tangent
-	local part = lastWall.part
-	local function nearFace(q, n)
-		return wallFrom(q + n * TRACE_SKIN, feetY, -n, 2 * TRACE_SKIN)
-	end
-	local function matches(h, n)
-		return h and h.Instance == part and unitFlat(h.Normal):Dot(n) > 0.985
-	end
-	local nodes, length, firstBend = {}, 0, nil
-	local limit = math.clamp(CONFIG.BRIDGE_DISTANCE, 2, 512)
-	local step = math.clamp(CONFIG.BRIDGE_STEP, 0.5, 4)
-	local stop = "range"
-	for _ = 1, 160 do
-		-- A solid rectangular part has a continuous flat face. The forward
-		-- probe still catches protrusions anywhere along the longer stride.
-		local block = part:IsA("Part") and part.Shape == Enum.PartType.Block
-		local stride = math.min(block and math.max(step, 12) or step, limit - length)
-		if stride < SEAM then break end
-		local front, d = wallFrom(p + normal * TRACE_SKIN, feetY, tangent, stride + TRACE_SKIN)
-		local hit
-		if front then
-			local nextN = unitFlat(front.Normal)
-			local closing = -nextN:Dot(tangent)
-			if closing > 0.05 then
-				-- Intersect the actual planes, undoing the forward probe's offset.
-				local toJoin = d - TRACE_SKIN * nextN:Dot(normal) / closing
-				if toJoin >= -SEAM and toJoin <= stride then
-					local join = p + tangent * math.max(toJoin, 0)
-					local nextT = Vector3.new(-nextN.Z, 0, nextN.X) * hand
-					local oldSide = nearFace(join - tangent * SEAM, normal)
-					local newSide = nearFace(join + nextT * (2 * TRACE_SKIN), nextN)
-					if matches(oldSide, normal) and newSide and newSide.Instance == front.Instance
-						and unitFlat(newSide.Normal):Dot(nextN) > 0.985 then hit = newSide end
-				end
-			end
-		end
-		if not hit then
-			local h = nearFace(p + tangent * stride, normal)
-			if matches(h, normal) then
-				hit = h
-			else
-				-- Locate the end of this face. A new part is eligible only right
-				-- at that seam, even if an aligned wall is visible farther ahead.
-				local lo, hi = 0, stride
-				while hi - lo > 0.02 do
-					local mid = (lo + hi) * 0.5
-					if matches(nearFace(p + tangent * mid, normal), normal) then lo = mid else hi = mid end
-				end
-				local edge = p + tangent * lo
-				if lo > 0.32 then
-					-- Keep the last reachable point on a short return wall, even
-					-- when the next long stride would land past its far end.
-					nodes[#nodes + 1] = { p = edge - tangent * 0.12, n = normal, t = tangent,
-						part = part, along = length + lo - 0.12, bend = firstBend }
-				end
-				local seamHit = nearFace(edge + tangent * SEAM, normal)
-				if seamHit and flat(seamHit.Position - edge).Magnitude <= SEAM * 1.6 then
-					hit = seamHit
-				else
-					-- The face may turn away around an outside corner. Approach
-					-- the adjoining side from just beyond the edge.
-					local wrap = wallFrom(edge + tangent * TRACE_SKIN - normal * SEAM,
-						feetY, -tangent, 2 * TRACE_SKIN)
-					if wrap and flat(wrap.Position - edge).Magnitude <= SEAM * 1.6
-						and unitFlat(wrap.Normal):Dot(tangent) > 0.15 then hit = wrap end
-				end
-				if not hit then stop = "wall ends"; break end
-			end
-		end
-		local q = flat(hit.Position) + Vector3.new(0, center.Y, 0)
-		local n = unitFlat(hit.Normal)
-		local advance = flat(q - p).Magnitude
-		if advance < 0.015 or n:Dot(normal) < -0.85 then stop = "edge"; break end
-		if length > step and hit.Instance == lastWall.part and n:Dot(lastWall.normal) > 0.985
-			and (p - start):Dot(startT) < 0 and (q - start):Dot(startT) >= 0
-			and math.abs((q - start):Dot(lastWall.normal)) < SEAM then stop = "loop"; break end
-		if not firstBend and n:Dot(lastWall.normal) < 0.94 then firstBend = length + advance end
-		length += advance
-		tangent = Vector3.new(-n.Z, 0, n.X) * hand
-		nodes[#nodes + 1] = { p = q, n = n, t = tangent, part = hit.Instance, along = length, bend = firstBend }
-		p, normal, part = q, n, hit.Instance
-	end
-	return nodes, length, stop
-end
-
-local function planWallLine(center, feetY, tangent, normal, dist, move, now)
-	local nodes, length, stop = traceWall(center, feetY, tangent, normal)
-	dbg.nodes = nodes
-	local lane = CONFIG.DESIRED_WALL_DISTANCE
-	local lead = CONFIG.CORNER_CUT_LEAD
-	local radius = math.max(math.min(CONFIG.BODY_RADIUS, lane - 0.03),
-		laneRadius(math.min(dist, lane)) + CONFIG.BRIDGE_CLEARANCE)
-	local straight, rejected
-	for i = #nodes, 1, -1 do
-		local v = nodes[i]
-		local target = v.p + v.n * lane
-		local rel = flat(target - center)
-		local ahead = rel:Dot(tangent)
-		if v.bend and CONFIG.CORNER_TURN and lead > 0 and v.bend <= lead + lane
-			and v.along - v.bend <= lead and ahead > 0.25 and rel:Dot(v.t) > 0.3
-			and v.along - rel.Magnitude > 0.55 and rel:Dot(normal) > 0.45
-			and (-tangent):Dot(move) <= v.t:Dot(move) + 0.05 then
-			local exit = cutExitFace(target, feetY, v.n, lane)
-			if not exit or exit.Instance ~= v.part then
-				rejected = "exit face missing"
-			elseif bodyCast(center, feetY, rel, radius) then
-				rejected = "diagonal blocked"
-			elseif not cutHasFloor(center, feetY, rel) then
-				rejected = "floor gap or step"
-			else
-				dbg.trace = string.format("%.0f studs, cut %.1f", length, rel.Magnitude)
-				return { target = target, normal = v.n, dir = v.t, part = v.part, input = move,
-					best = rel.Magnitude, progressAt = now, radius = radius, approach = rel.Unit }
-			end
-		elseif CONFIG.BRIDGE and not v.bend and ahead > 1
-			and -rel:Dot(normal) <= ahead * math.tan(math.rad(CONFIG.BRIDGE_MAX_ANGLE))
-			and not bodyCast(center, feetY, rel, radius) then
-			straight = target
-			break
-		end
-	end
-	dbg.trace = string.format("%.0f studs, %s%s", length, stop, rejected and (", " .. rejected) or "")
-	return nil, straight
-end
-
 
 -- Which way along the wall (+1/-1 along tangent0)
 local function pickSide(center, feetY, tangent0, along0, move, now)
-	-- committed (way out of a corner / an escape): keep it until you turn your camera
-	if commit then
-		if now < commit.untilT and move:Dot(commit.input) > CONFIG.COMMIT_TURN then
-			local d = tangent0:Dot(commit.dir)
-			if math.abs(d) > 0.3 then
-				side, sideTime = (d > 0) and 1 or -1, now
-				return side
-			end
-		else
-			commit = nil
-		end
-	end
 	if math.abs(along0) >= CONFIG.HEAD_ON_DOT then
 		side, sideTime = (along0 > 0) and 1 or -1, now -- you're clearly going one way: that way
 		return side
@@ -861,56 +668,19 @@ local function pickSide(center, feetY, tangent0, along0, move, now)
 	return side
 end
 
--- Stuck: go the open way that's the smallest turn from `goal` (where you were heading).
--- `out` = away from the wall you're on (nil away from walls): never into it; straight back only if boxed in.
-local function startEscape(center, feetY, goal, out, move, now, why)
+-- Briefly retry the current heading on a stall; obstacle sidesteps are handled separately.
+local function startEscape(goal, move, now, why)
 	stuckTries += 1
-	local cands = {}
-	local function add(d)
-		d = flat(d)
-		if d.Magnitude > 1e-3 then cands[#cands + 1] = d.Unit end
-	end
-	for deg = 30, 150, 30 do
-		add(rotateFlat(goal, math.rad(deg)))
-		add(rotateFlat(goal, -math.rad(deg)))
-	end
-	-- along every wall right next to you (in a corner the way out is along one of them)
-	for i = 0, 7 do
-		local a = i * TWO_PI / 8
-		local hit = wallFrom(center, feetY, Vector3.new(math.sin(a), 0, math.cos(a)), 2.5)
-		if hit then
-			local n = unitFlat(hit.Normal)
-			if n.Magnitude > 0.5 then
-				local t = Vector3.new(-n.Z, 0, n.X)
-				add(t); add(-t); add(t + n * 0.35); add(-t + n * 0.35)
-			end
-		end
-	end
-	local function score(d) return d:Dot(goal) + 0.3 * d:Dot(move) end
-	table.sort(cands, function(a, b) return score(a) > score(b) end)
-	local chosen = nil
-	for _, d in ipairs(cands) do
-		if (not out or d:Dot(out) > -0.05) and isOpen(center, feetY, d, CONFIG.ESCAPE_CHECK) then
-			chosen = d
-			break
-		end
-	end
-	if not chosen then
-		chosen = out or -goal -- boxed in: back out
-		humanoid.Jump = true
-		why = why .. ", boxed in"
-	end
 	escapeEarlyOk = stuckTries == 1
 	if stuckTries >= CONFIG.JUMP_AFTER_TRIES then
 		humanoid.Jump = true
 		stuckTries = 0
 		why = why .. ", jump"
 	end
-	escapeDir, escapeGoal, escapeInput = chosen, goal, move
+	escapeDir, escapeGoal, escapeInput = goal, goal, move
 	escapeStart, escapeUntil = now, now + CONFIG.ESCAPE_TIME
 	stats.escapes += 1
-	event(string.format("ESCAPE (%s) -> %d deg off your input", why,
-		math.floor(math.deg(math.acos(math.clamp(chosen:Dot(move), -1, 1))) + 0.5)))
+	event("ESCAPE (" .. why .. ")")
 end
 
 -- returns stuck?, speed. Only counts on the ground, running, at normal speed (not climbing, not
@@ -949,7 +719,7 @@ end
 local function freeMode(center, feetY, move, mag, dt, now)
 	local stuck, speed = updateStuck(dt, mag)
 	if stuck then
-		startEscape(center, feetY, move, nil, move, now, string.format("stuck, no wall, speed %.1f", speed))
+		startEscape(move, move, now, string.format("stuck, no wall, speed %.1f", speed))
 		return "escape", move, escapeDir, mag
 	end
 	if not CONFIG.FREE_AVOID then return "free", move, nil, mag end
@@ -1015,7 +785,7 @@ local function decide(dt, now)
 			local n = lastWall.normal
 			side = move:Dot(Vector3.new(-n.Z, 0, n.X)) >= 0 and 1 or -1
 		end
-		sideTime, wallLockUntil, escapeUntil, freeSide = now, 0, 0, 0
+		sideTime, escapeUntil, freeSide = now, 0, 0
 		smoothDir, lastTarget, targetRate = nil, nil, 0
 		event("INPUT: reversed along wall")
 	end
@@ -1034,56 +804,8 @@ local function decide(dt, now)
 		end
 	end
 
-	-- Follow a fixed corner target even while crossing outside wall-detection range.
-	if cornerCut then
-		local c = cornerCut
-		local rel = flat(c.target - center)
-		local remaining = rel.Magnitude
-		-- At sprint speed one physics step can pass the target. Detect crossing
-		-- its plane within the exit lane so steering never doubles back to a dot.
-		local crossed = rel:Dot(c.approach) <= 0
-			and math.abs(rel:Dot(c.normal)) <= CONFIG.DESIRED_WALL_DISTANCE
-		local arrive = math.clamp(flat(hrp.AssemblyLinearVelocity).Magnitude * dt, 0.15,
-			CONFIG.DESIRED_WALL_DISTANCE)
-		-- The whole chord was checked at launch. Recheck the approaching section
-		-- for changes each frame, including extra distance at sprint speed.
-		local check = remaining > 0.01 and rel.Unit * math.min(remaining,
-			math.max(8, flat(hrp.AssemblyLinearVelocity).Magnitude * math.max(0.2, 2 * dt))) or rel
-		if remaining < c.best - 0.05 then
-			c.best, c.progressAt = remaining, now
-		end
-		local face = cutExitFace(c.target, feetY, c.normal, CONFIG.DESIRED_WALL_DISTANCE)
-		local reason
-		-- Allow a continuous camera turn from the original heading toward the exit.
-		local arc, yaw = signedAngle(c.input, c.dir), signedAngle(c.input, move)
-		local tolerance = math.acos(math.clamp(CONFIG.COMMIT_TURN, -1, 1))
-		local turnedAway = (yaw < math.min(0, arc) - tolerance or yaw > math.max(0, arc) + tolerance)
-			and move:Dot(c.dir) < CONFIG.COMMIT_TURN
-		if not CONFIG.CORNER_TURN or CONFIG.CORNER_CUT_LEAD <= 0 or turnedAway then
-			reason = "input or settings changed"
-		elseif humanoid.FloorMaterial == Enum.Material.Air then
-			reason = "left ground"
-		elseif not face or face.Instance ~= c.part then
-			reason = "exit face changed"
-		elseif crossed or remaining <= arrive then
-			lastWall = { part = face.Instance, point = face.Position, normal = c.normal, seen = now }
-			wallLockUntil = now + 0.5
-			commit = { dir = c.dir, input = move, untilT = now + CONFIG.COMMIT_TIME, corner = true }
-			side, sideTime = Vector3.new(-c.normal.Z, 0, c.normal.X):Dot(c.dir) > 0 and 1 or -1, now
-			smoothDir, lastTarget, targetRate = c.dir, nil, 0
-			event("CUT complete: following exit wall")
-		elseif bodyCast(center, feetY, check, c.radius) or not cutHasFloor(center, feetY, check) then
-			reason = "diagonal blocked"
-		elseif now - c.progressAt > 0.35 then
-			reason = "no progress"
-		else
-			return "cut", move, rel, mag
-		end
-		if reason then event("CUT cancelled: " .. reason) end
-		cornerCut, bridgeAim, nextCutProbe = nil, nil, now + 0.15
-	end
 	local prevPart = lastWall and lastWall.part
-	local hit, dist, sawLast = findWall(center, feetY, detour, detour > 0 or now < wallLockUntil)
+	local hit, dist, sawLast = findWall(center, feetY, detour, detour > 0)
 	if hit then
 		lastWall = { point = hit.Position, part = hit.Instance, normal = unitFlat(hit.Normal), seen = now }
 		if detour > 0 and not sawLast and hit.Instance ~= prevPart then
@@ -1132,64 +854,14 @@ local function decide(dt, now)
 	intentTangent = tangent
 	local laneDist = CONFIG.DESIRED_WALL_DISTANCE + detour
 
-	if not hit or detour > 0 or humanoid.FloorMaterial == Enum.Material.Air then
-		bridgeAim, tracePart = nil, nil
-		dbg.nodes, dbg.trace = nil, nil
-	elseif (CONFIG.BRIDGE or (CONFIG.CORNER_TURN and CONFIG.CORNER_CUT_LEAD > 0)) and
-		(now >= nextCutProbe or tracePart ~= lastWall.part or not traceDirection or traceDirection:Dot(tangent) < 0.9) then
-		-- Bound distance traveled between plans at higher running speeds.
-		nextCutProbe = now + math.clamp(3 / math.max(flat(hrp.AssemblyLinearVelocity).Magnitude, 1), 0.03, 0.12)
-		tracePart, traceDirection = lastWall.part, tangent
-		cornerCut, bridgeAim = planWallLine(center, feetY, tangent, rhat, dist, move, now)
-		if cornerCut then
-			bridgeAim, commit, stuckTime = nil, nil, 0
-			stats.corners += 1
-			event("CUT start: " .. dbg.trace .. " -> " .. cornerCut.part:GetFullName())
-			return "cut", move, flat(cornerCut.target - center), mag
-		end
-	end
-
-	-- INSIDE CORNER: a real wall straight ahead -> turn before you reach it. Out of the corner either
-	-- along the wall ahead (away from this one) or back along this one (away from that one): whichever is
-	-- the smaller turn from where you're heading.
-	if CONFIG.CORNER_TURN and detour == 0 then
-		local front, fd = wallFrom(center, feetY, tangent, laneDist + CONFIG.CORNER_EARLY + 0.3)
-		local n = front and unitFlat(front.Normal)
-		if front and fd <= laneDist + CONFIG.CORNER_EARLY and n.Magnitude > 0.5 and n:Dot(tangent) < -0.5 then
-			local ahead = Vector3.new(-n.Z, 0, n.X)
-			if ahead:Dot(rhat) < 0 then ahead = -ahead end
-			local back = -tangent
-			if back:Dot(move) > ahead:Dot(move) + 0.05 and isOpen(center, feetY, back, CONFIG.ESCAPE_CHECK) then
-				tangent = back
-				side, sideTime = -(side or 1), now
-				commit = { dir = back, input = move, untilT = now + CONFIG.COMMIT_TIME, corner = true }
-				event("CORNER: back along this wall (you're facing it more)")
-			else
-				lastWall = { point = front.Position, part = front.Instance, normal = n, seen = now }
-				bridgeAim, tracePart = nil, nil
-				wallLockUntil = now + 0.5
-				rhat, dist = n, flat(center - front.Position):Dot(n)
-				tangent0 = Vector3.new(-rhat.Z, 0, rhat.X)
-				side, sideTime = (tangent0:Dot(ahead) > 0) and 1 or -1, now
-				tangent = ahead
-				commit = { dir = ahead, input = move, untilT = now + CONFIG.COMMIT_TIME, corner = true }
-				event("CORNER: along the wall ahead: " .. front.Instance:GetFullName())
-			end
-			away = move:Dot(rhat)
-			stats.corners += 1
-		end
-	end
 	dbg.dist, dbg.away = dist, away
 
-	-- STUCK? go the open way that's the smallest turn
+	-- Preserve local unstick and jump behavior on the current wall lane.
 	local stuck, speed = updateStuck(dt, mag)
 	if stuck then
-		startEscape(center, feetY, tangent, rhat, move, now, string.format("stuck on a wall, speed %.1f", speed))
-		commit = { dir = escapeDir, input = move, untilT = now + CONFIG.COMMIT_TIME }
-		if escapeDir:Dot(tangent) > 0.3 then -- still going the same way along it: move the line out a bit
-			detour = math.min(detour + CONFIG.UNSTICK_DETOUR, CONFIG.MAX_DETOUR)
-			holdLaneUntil = now + CONFIG.ESCAPE_TIME + CONFIG.UNSTICK_HOLD
-		end
+		startEscape(tangent, move, now, string.format("stuck on a wall, speed %.1f", speed))
+		detour = math.min(detour + CONFIG.UNSTICK_DETOUR, CONFIG.MAX_DETOUR)
+		holdLaneUntil = now + CONFIG.ESCAPE_TIME + CONFIG.UNSTICK_HOLD
 		return "escape", move, escapeDir, mag
 	end
 
@@ -1224,15 +896,12 @@ local function decide(dt, now)
 		laneDist = CONFIG.DESIRED_WALL_DISTANCE + detour
 	end
 
-	-- the line: the furthest point along the wall you can reach straight (shortest), else a tight hug
+	-- Follow the current wall at the selected lane distance.
 	local dir, mode
 	local offset = laneDist - dist
 	if detour > 0 and offset > 0.2 then
 		-- stepping out round something: at least 45 degrees out, so you're clear in time
 		dir, mode = tangent * math.clamp(offset, 0.6, CONFIG.HUG_LOOKAHEAD) + rhat * offset, "detour"
-	elseif CONFIG.BRIDGE and detour == 0 and math.abs(offset) <= 0.08 and bridgeAim
-		and flat(bridgeAim - center):Dot(tangent) > 1 then
-		dir, mode = flat(bridgeAim - center), "bridge"
 	else
 		dir, mode = tangent * CONFIG.HUG_LOOKAHEAD + rhat * offset, "hug"
 		if offset < -0.05 and bodyCast(center, feetY, dir, laneRadius(laneDist)) then
@@ -1241,8 +910,6 @@ local function decide(dt, now)
 	end
 	if detour > 0 then
 		mode = "detour"
-	elseif commit and commit.corner then
-		mode = "corner"
 	end
 	-- steering away from the wall: hand control back to you gradually
 	if away > CONFIG.BLEND_FROM + extra and dir.Magnitude > 1e-3 then
@@ -1318,14 +985,12 @@ local LOG_MAX = 400
 local logBuf, logN = {}, 0
 local lastBackward = false
 local hudGui, hudLabel, lastHud = nil, nil, 0
-local visFolder, visInput, visSteer, visWall, visAim = nil, nil, nil, nil, nil
-local traceDots, drawnNodes = {}, nil
+local visFolder, visInput, visSteer, visWall = nil, nil, nil, nil
 local lap, laps = nil, {}
 local lastFrame = { mode = "idle", dev = 0, speed = 0, tax = 1 }
 
 local MODE_COLORS = {
-	cut = Color3.fromRGB(255, 218, 75),
-	hug = Color3.fromRGB(0, 200, 255), bridge = Color3.fromRGB(0, 255, 120), detour = Color3.fromRGB(255, 170, 0),
+	hug = Color3.fromRGB(0, 200, 255), detour = Color3.fromRGB(255, 170, 0),
 	escape = Color3.fromRGB(255, 60, 60), sidestep = Color3.fromRGB(255, 120, 255),
 }
 
@@ -1370,13 +1035,11 @@ local function setDebug(on)
 		visInput = visPart(Color3.new(1, 1, 1), Vector3.new(0.1, 0.1, 4))
 		visSteer = visPart(MODE_COLORS.hug, Vector3.new(0.18, 0.18, 4))
 		visWall = visPart(Color3.fromRGB(255, 220, 0), Vector3.new(0.5, 0.5, 0.5), Enum.PartType.Ball)
-		visAim = visPart(MODE_COLORS.bridge, Vector3.new(0.7, 0.7, 0.7), Enum.PartType.Ball)
 		refreshFilter()
 	elseif not on and hudGui then
 		pcall(function() hudGui:Destroy() end)
 		pcall(function() visFolder:Destroy() end)
 		hudGui, hudLabel, visFolder = nil, nil, nil
-		traceDots, drawnNodes = {}, nil
 	end
 end
 
@@ -1397,7 +1060,7 @@ local function record(now, dt, mode, move, applied)
 		local d = math.clamp(applied:Dot(move), -1, 1)
 		dev = math.deg(math.acos(d))
 		stats.offLine += speed * dt * (1 - d)
-		local backward = d < -0.05 and mode ~= "corner" -- (out of a corner you're facing is meant to turn you round)
+		local backward = d < -0.05
 		if backward then
 			stats.backward += 1
 			if not lastBackward then event("BACKWARD (" .. mode .. ")") end
@@ -1420,39 +1083,13 @@ local function record(now, dt, mode, move, applied)
 		now, mode, dev, speed, dbg.dist, dbg.away, detour, tax, pendingEvent
 	pendingEvent = nil
 	lastFrame = e
-	e.trace = dbg.trace
 
 	if visFolder then
 		local base = hrp.Position - Vector3.new(0, 1.5, 0)
-		local nodes = attached and dbg.nodes or nil
-		if nodes ~= drawnNodes then
-			drawnNodes = nodes
-			for i = 1, math.max(#traceDots, nodes and #nodes or 0) do
-				local v = nodes and nodes[i]
-				if v then
-					if not traceDots[i] then
-						traceDots[i] = visPart(Color3.fromRGB(70, 200, 255), Vector3.new(0.32, 0.32, 0.32), Enum.PartType.Ball)
-					end
-					traceDots[i].CFrame = CFrame.new(v.p + v.n * 0.18)
-				else
-					traceDots[i].CFrame = HIDE
-				end
-			end
-		end
 		arrow(visInput, base, move, 4)
 		arrow(visSteer, base + Vector3.new(0, 0.15, 0), applied, 5)
 		visSteer.Color = MODE_COLORS[mode] or Color3.fromRGB(200, 200, 200)
 		visWall.CFrame = (attached and lastWall) and CFrame.new(lastWall.point) or HIDE
-		visAim.CFrame = (attached and bridgeAim and mode == "bridge") and CFrame.new(bridgeAim) or HIDE
-		if mode == "cut" and cornerCut then
-			local target = Vector3.new(cornerCut.target.X, base.Y, cornerCut.target.Z)
-			visAim.CFrame = CFrame.new(target)
-			local delta = target - base
-			visSteer.Size = Vector3.new(0.18, 0.18, math.max(delta.Magnitude, 0.05))
-			if delta.Magnitude > 0.01 then arrow(visSteer, base, delta.Unit, delta.Magnitude) end
-		else
-			visSteer.Size = Vector3.new(0.18, 0.18, 4)
-		end
 	end
 end
 
@@ -1469,10 +1106,9 @@ local function hudText(now)
 			fmt(f.away, "%+.2f"), detour, math.floor((dbg.follow or 0) * 100 + 0.5)),
 		string.format("speed %4.1f  steered %3d deg off your input   speed vs facing x%.3f",
 			f.speed, math.floor(f.dev + 0.5), f.tax),
-		string.format("escapes %d  detours %d  corners %d  backward frames %d  off your line %.1f studs",
-			stats.escapes, stats.detours, stats.corners, stats.backward, stats.offLine),
+		string.format("escapes %d  detours %d  backward frames %d  off your line %.1f studs",
+			stats.escapes, stats.detours, stats.backward, stats.offLine),
 		"on: " .. ((attached and lastWall and lastWall.part.Parent) and lastWall.part:GetFullName() or "-"),
-		"wall trace: " .. (dbg.trace or "-"),
 	}
 	if lap then
 		lines[#lines + 1] = string.format("lap %.2fs  %.1f studs  (running, F8 to stop)", now - lap.start, lap.dist)
@@ -1502,15 +1138,15 @@ local function dumpLog()
 		if e and e.t and now - e.t <= CONFIG.LOG_SECONDS then
 			count += 1
 			if e.event or e.mode ~= prevMode or e.dev > 20 or count % 6 == 0 then
-				out[#out + 1] = string.format("%6.2f %-8s spd %4.1f dev %3d x%.3f wall %s away %s det %.1f trace %s%s",
+				out[#out + 1] = string.format("%6.2f %-8s spd %4.1f dev %3d x%.3f wall %s away %s det %.1f%s",
 					e.t - now, e.mode, e.speed, math.floor(e.dev + 0.5), e.tax, fmt(e.dist, "%.2f"),
-					fmt(e.away, "%+.2f"), e.detour, e.trace or "-", e.event and ("  << " .. e.event) or "")
+					fmt(e.away, "%+.2f"), e.detour, e.event and ("  << " .. e.event) or "")
 			end
 			prevMode = e.mode
 		end
 	end
-	out[#out + 1] = string.format("totals: escapes %d, detours %d, corners %d, backward frames %d, off your line %.1f studs,"
-		.. " ignored hits caught %d", stats.escapes, stats.detours, stats.corners, stats.backward, stats.offLine, stats.ignoredHits)
+	out[#out + 1] = string.format("totals: escapes %d, detours %d, backward frames %d, off your line %.1f studs,"
+		.. " ignored hits caught %d", stats.escapes, stats.detours, stats.backward, stats.offLine, stats.ignoredHits)
 	local folders = {}
 	for f in pairs(ignoredFolders) do folders[#folders + 1] = f:GetFullName() end
 	out[#out + 1] = "ignoring: " .. (#folders > 0 and table.concat(folders, ", ") or "(none found!)")
@@ -1568,13 +1204,8 @@ local function onStep(dt)
 	end
 
 	local applied = nil
-	if mode == "cut" then
-		-- The clearance check is for this exact segment. Start on its heading immediately.
-		applied = unitFlat(dir)
-		smoothDir, lastTarget, targetRate = applied, nil, 0
-		humanoid:Move(applied * mag, false)
-	elseif dir and flat(dir).Magnitude > 1e-3 then
-		applied = steer(dir, mag, dt, mode == "hug" or mode == "detour" or mode == "corner")
+	if dir and flat(dir).Magnitude > 1e-3 then
+		applied = steer(dir, mag, dt, mode == "hug" or mode == "detour")
 	else
 		smoothDir = move -- you're steering yourself: the next correction starts from your direction
 		lastTarget, targetRate = nil, 0
