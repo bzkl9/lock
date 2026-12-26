@@ -6,7 +6,16 @@ if _G.AimAssistKill and type(_G.AimAssistKill) == "function" then
     pcall(_G.AimAssistKill)
 end
 
+local guideMarker
+local function clearGuide()
+    if guideMarker then
+        guideMarker:Destroy()
+        guideMarker = nil
+    end
+end
+
 _G.AimAssistKill = function()
+    clearGuide()
     if _G.AimAssistConn and type(_G.AimAssistConn.Disconnect) == "function" then
         pcall(function() _G.AimAssistConn:Disconnect() end)
         _G.AimAssistConn = nil
@@ -426,7 +435,30 @@ local function clearLockedTargetVisuals()
     lockedHighlight = nil; lockedBillboard = nil; _G.AimAssistLockedHighlight = nil; _G.AimAssistLockedBillboard = nil
 end
 
+-- Only mark the exact selected model, even if multiple survivors share a name.
+local function syncGuide()
+    local target = redHighlightedTarget
+    if target and redHighlight and redHighlight.Parent == workspace and redHighlight.Enabled
+        and redHighlight.Adornee == target then
+        local players = workspace:FindFirstChild("Players")
+        local survivors = players and players:FindFirstChild("Survivors")
+        if survivors and target.Parent == survivors then
+            if guideMarker and guideMarker.Parent == target then return end
+            clearGuide()
+            -- Leave any unrelated object with this name untouched.
+            if target:FindFirstChild("Guide") then return end
+            guideMarker = Instance.new("BoolValue")
+            guideMarker.Name = "Guide"
+            guideMarker.Value = true
+            guideMarker.Parent = target
+            return
+        end
+    end
+    clearGuide()
+end
+
 local function setRedHighlight(targetChar)
+    clearGuide()
     if redHighlight then pcall(function() redHighlight:Destroy() end) end
     redHighlight = nil; redHighlightedTarget = nil; _G.AimAssistRedHighlight = nil
     if not targetChar or not targetChar.Parent then return end
@@ -441,9 +473,11 @@ local function setRedHighlight(targetChar)
         return hi
     end)
     if ok then redHighlight = h; redHighlightedTarget = targetChar; _G.AimAssistRedHighlight = h end
+    syncGuide()
 end
 
 local function clearRedHighlight()
+    clearGuide()
     if redHighlight then pcall(function() redHighlight:Destroy() end) end
     redHighlight = nil; redHighlightedTarget = nil; _G.AimAssistRedHighlight = nil
 end
@@ -1643,6 +1677,7 @@ end
 
 -- main loop
 _G.AimAssistConn = RunService.RenderStepped:Connect(function(dt)
+    if redHighlightedTarget then syncGuide() end
     -- Automatically unlock/unhighlight dead targets.  If the currently
     -- locked target dies (health reaches zero or character disappears),
     -- disable aim assist and clear all locked visuals.  Similarly, if
