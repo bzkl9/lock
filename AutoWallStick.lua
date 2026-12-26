@@ -7,8 +7,12 @@
 	ALONG WALLS
 	  * Get within STICK_DETECT_DISTANCE of a wall while moving along it and it pulls you in to
 	    DESIRED_WALL_DISTANCE while moving along the current wall.
-	  * Pushing straight into a wall: it keeps the way it picked (no left/right flicker), and if it has none
-	    yet it takes whichever side is open.
+	  * Something in your way (wall, T, L, U shape, post): it measures the way round both ends and takes the
+	    SHORTER one, even if your camera points a bit the other way (up to SIDE_CHOSEN_DOT). It cuts the
+	    corner: from up to ROUTE_AHEAD studs out it runs straight at the corner it has to clear, shaves it, and
+	    gives you back control the moment your own direction is open. Aim clearly along the wall (or press
+	    A/D) and you choose the side.
+	  * Running into an inside corner: same check, so it doesn't bounce between the two walls.
 	  * Steering away from the wall it eases off, and lets go past LEAVE_DOT.
 
 	SMALL OBSTACLES (only small ones: long things are followed like walls / left to you)
@@ -99,6 +103,18 @@ local CONFIG = {
 	CURVE_EXTRA = 0.35,            -- ...so it forgives this much more "steering away" (camera behind the curve)
 	HEAD_ON_DOT = 0.35,            -- less "along" than this = you're pushing into the wall (keeps its side)
 	SIDE_MEMORY = 0.6,             -- seconds a picked side is kept while you push into the wall
+
+	-- shortest way past what's in front of you
+	ROUTE = true,                  -- false = old behaviour (your camera's lean decides, no corner cutting)
+	ROUTE_AHEAD = 12,              -- starts cutting this far before you'd run into it (0 = only once you're at the wall)
+	SIDE_CHOSEN_DOT = 0.6,         -- aiming along the wall more than this (~37 deg off straight-in) = you chose the side
+	ROUTE_MAX = 40,                -- furthest way round it checks (studs); ends further than this: your lean decides
+	ROUTE_LEAN_BONUS = 1,          -- how many studs your lean is worth (only settles near-ties)
+	ROUTE_KEEP_ANGLE = 35,         -- turn more than this (deg) and it measures again from where you are
+	ROUTE_STEP = 1.5,              -- detail of the check
+	ROUTE_RADIUS = 1.0,            -- body size for it: how tightly it shaves corners (clipping them? raise a little)
+	ROUTE_CLEAR = 4,               -- must be able to run on this far to count as past it
+	ROUTE_FORGET = 0.25,           -- off the wall this long = done with it, next one is a fresh choice
 	HUG_LOOKAHEAD = 1.6,           -- forward distance over which to correct a straight-wall gap
 	STEER_SMOOTHING = 0.04,        -- seconds (on curves it leads by this much, so it doesn't drift wide)
 	GRACE_KEEP_SECONDS = 0.12,     -- keep the last wall this long if it's briefly not seen
@@ -171,6 +187,11 @@ local detour, returnTimer, lastAvoidCheck = 0, 0, 0
 local holdLaneUntil = 0
 local side, sideTime = nil, 0   -- which way along the wall (+1/-1 relative to the wall's tangent)
 local intentTangent, intentInput
+local route = nil               -- the measured way round it's running: { side, input, goal, start, past, path, at, ... }
+local routeRetry, routeRetryDir = 0, nil -- nothing found: don't measure again until this time (or you turn)
+local passing = nil             -- { input, untilT }: just cleared something, your own line is open: don't pull you back
+local lastPick = nil            -- direction it went along the wall last frame (tells corners from you turning)
+local routeText = "-"
 local freeSide, freeUntil, freeMove = 0, 0, nil
 local stuckTime, stuckTries, freeTime = 0, 0, 0
 local escapeDir, escapeUntil, escapeStart, escapeGoal, escapeInput, escapeEarlyOk = nil, 0, 0, nil, nil, false
@@ -178,7 +199,7 @@ local bodyTurning = false
 local prevMove, inputYawRate = nil, 0       -- how fast your input direction is turning (rad/s)
 local lastTarget, targetRate = nil, 0       -- how fast the line is turning (for the curve lead)
 local dbg = { dist = nil, away = nil, follow = 0 }
-local stats = { escapes = 0, detours = 0, corners = 0, backward = 0, offLine = 0, ignoredHits = 0 }
+local stats = { escapes = 0, detours = 0, corners = 0, backward = 0, offLine = 0, ignoredHits = 0, routes = 0 }
 local pendingEvent = nil
 
 local function event(text)
@@ -576,22 +597,22 @@ local function climbableHit(from, feetY, dir, hit)
 	return hit.Position.Y <= prevY + 0.5
 end
 
--- How far your body can go from `from` along `delta` before hitting something (nil = all clear).
+-- How far your body can go from `from` along `delta` before hitting something (nil = all clear), and the hit.
 -- Knee + waist height; things you can walk on (floor, ramps, stairs, curbs) don't count.
 local function bodyCast(from, feetY, delta, radius)
 	if delta.Magnitude < 0.05 then return nil end
 	radius = radius or CONFIG.BODY_RADIUS
 	local dir = flat(delta)
 	dir = dir.Magnitude > 1e-3 and dir.Unit or nil
-	local best = nil
+	local best, bestHit = nil, nil
 	for _, h in ipairs(CONFIG.BODY_HEIGHTS) do
 		local hit = sphereCast(Vector3.new(from.X, feetY + h, from.Z), radius, delta)
 		if hit and isSteep(hit) and (not best or hit.Distance < best)
 			and not (dir and climbableHit(from, feetY, dir, hit)) then
-			best = hit.Distance
+			best, bestHit = hit.Distance, hit
 		end
 	end
-	return best
+	return best, bestHit
 end
 
 -- body size for checks along a lane this far from the wall: never closer than WALL_GAP to the wall,
@@ -645,18 +666,202 @@ local function releaseWall()
 	intentTangent, intentInput = nil, nil
 end
 
+-- SHORTEST WAY PAST. Two scouts walk along the obstacle's edge from where you'd run into it, one each way,
+-- until they can run straight on past it. They go round outside corners and along inside ones, so a T, L or
+-- U shape is measured properly. The path each one leaves is then pulled tight from where you are now (that's
+-- the corner cutting) and the one that's really shorter to run wins.
+-- Side +1 = left, -1 = right (as seen facing the wall).
+local SCOUT_GAP = 0.1 -- kept off the walls (a check that starts touching a part wouldn't see it)
+
+-- returns "past", "lost" (drop, or nothing to follow) or nil (keep going)
+local function scoutStep(t, start, goal, past)
+	local R, step = CONFIG.ROUTE_RADIUS, CONFIG.ROUTE_STEP
+	-- can it run on from here, all the way past the wall you were facing?
+	local ahead = goal * math.max(past - flat(t.pos - start):Dot(goal), CONFIG.ROUTE_CLEAR)
+	if not bodyCast(t.pos, t.y, ahead, R)
+		and not cast(Vector3.new(t.pos.X, t.y + CONFIG.BODY_HEIGHTS[1], t.pos.Z), ahead) then
+		return "past"
+	end
+	-- one step along the edge
+	local dir = rotateFlat(t.n, t.side * math.pi / 2)
+	local d, hit = bodyCast(t.pos, t.y, dir * step, R)
+	local go = d and math.max(d - SCOUT_GAP, 0) or step
+	local pos = t.pos + dir * go
+	t.len += go
+	if hit then
+		-- inside corner: carry on along what's in front
+		local n = unitFlat(t.pos + dir * d - hit.Position)
+		if n.Magnitude < 0.5 then n = -dir end
+		t.pos, t.n = pos, n
+		t.turns = go < 0.1 and t.turns + 1 or 0
+	else
+		local toWall = -t.n
+		d, hit = bodyCast(pos, t.y, toWall * (step * 1.5 + SCOUT_GAP * 2), R)
+		if hit then
+			local n = unitFlat(pos + toWall * d - hit.Position)
+			if n.Magnitude < 0.5 then n = t.n end
+			t.pos, t.n, t.turns = pos + toWall * (d - SCOUT_GAP), n, 0
+			t.len += math.abs(d - SCOUT_GAP)
+		else
+			-- past the end of it: back up to just past the corner, then turn round it
+			for _ = 1, 3 do
+				go /= 2
+				if not bodyCast(pos - dir * go, t.y, toWall * (step * 1.5 + SCOUT_GAP * 2), R) then
+					pos -= dir * go
+					t.len -= go
+				end
+			end
+			t.pos, t.n = pos, dir
+			t.turns += 1
+		end
+	end
+	if t.turns > 4 then return "lost" end
+	local ground = cast(Vector3.new(t.pos.X, t.y + 2, t.pos.Z), Vector3.new(0, -10, 0))
+	if not ground then return "lost" end -- never send you off an edge
+	t.y = ground.Position.Y
+	t.path[#t.path + 1] = t.pos
+	return nil
+end
+
+-- can you run straight from `from` to p? (radius a bit smaller if you're touching something: a check that
+-- starts inside a wall wouldn't see it)
+local function canReach(from, feetY, p, radius)
+	local d = flat(p - from)
+	local len = d.Magnitude
+	if len < 0.3 then return true end
+	if bodyCast(from, feetY, d, radius) then return false end
+	if cast(Vector3.new(from.X, feetY + CONFIG.BODY_HEIGHTS[1], from.Z), d) then return false end
+	for i = 1, math.floor(len / 3) do -- and there's ground all the way
+		local q = from + d * (i * 3 / len)
+		if not cast(Vector3.new(q.X, feetY + 2, q.Z), Vector3.new(0, -10, 0)) then return false end
+	end
+	return true
+end
+
+-- the furthest point of the path you can run straight to (after index `at`)
+local function furthest(path, at, from, feetY, radius)
+	for i = #path, at + 1, -1 do
+		if canReach(from, feetY, path[i], radius) then return i end
+	end
+	return at
+end
+
+-- Measures both ways round and starts `route` along the shorter one. Returns its side, or nil if neither end
+-- is within reach. start = body position where you'd touch it, n = the face there, goal = the way past it.
+local function planRoute(center, feetY, move, start, n, goal, anySide)
+	local along0 = move:Dot(Vector3.new(-n.Z, 0, n.X))
+	local past = CONFIG.ROUTE_RADIUS + SCOUT_GAP + 2.5
+	local scouts = {}
+	for i, s in ipairs({ 1, -1 }) do
+		local lean = along0 * s
+		scouts[i] = { side = s, pos = start, y = feetY, n = n, len = 0, turns = 0, path = { start },
+			lean = lean,
+			-- the more you lean away from a side, the closer its end has to be
+			limit = CONFIG.ROUTE_MAX * (anySide and 1 or 1 - math.clamp(-lean, 0, 0.9)) }
+	end
+	-- leaning moves the spot you'd hit: the other way can still turn out shorter by up to this much
+	local slack = 2 * math.abs(flat(start - center):Dot(Vector3.new(-n.Z, 0, n.X))) + 2
+	for _ = 1, 160 do
+		local t = nil
+		for _, c in ipairs(scouts) do
+			if not c.out and not c.done and (not t or c.len < t.len) then t = c end
+		end
+		if not t then break end
+		local r = scoutStep(t, start, goal, past)
+		if r == "past" then
+			t.done = true
+			for _, c in ipairs(scouts) do c.limit = math.min(c.limit, t.len + slack) end
+		elseif r == "lost" or t.len >= t.limit then
+			t.out = true
+		end
+	end
+	if scouts[1].done and scouts[2].done and scouts[1].len < 0.1 and scouts[2].len < 0.1 then
+		return nil -- nothing in the way after all
+	end
+	local best = nil
+	for _, t in ipairs(scouts) do
+		if t.done then
+			local path = t.path
+			path[#path + 1] = t.pos + goal * CONFIG.ROUTE_CLEAR
+			t.at = furthest(path, 0, center, feetY, CONFIG.ROUTE_RADIUS)
+			t.at = math.max(t.at, 1)
+			t.cost = flat(path[t.at] - center).Magnitude
+			for i = t.at + 1, #path do t.cost += flat(path[i] - path[i - 1]).Magnitude end
+			t.cost -= flat(path[#path] - start):Dot(goal) + math.max(t.lean, 0) * CONFIG.ROUTE_LEAN_BONUS
+			if not best or t.cost < best.cost then best = t end
+		end
+	end
+	if not best then return nil end
+	local other = scouts[1] == best and scouts[2] or scouts[1]
+	local function name(t) return t.side > 0 and "LEFT" or "RIGHT" end
+	routeText = string.format("%s round it, %s %s", name(best), name(other):lower(),
+		other.cost and string.format("is %.1f studs longer", other.cost - best.cost) or "is much longer")
+	stats.routes += 1
+	event("ROUTE " .. routeText)
+	route = { side = best.side, input = move, goal = goal, start = start, past = past, path = best.path,
+		at = best.at, scanAt = 0 }
+	return best.side
+end
+
+-- Something straight ahead of you, before you're at it: start going round it now.
+local function planAhead(center, feetY, move, now, skipFace)
+	if not CONFIG.ROUTE or CONFIG.ROUTE_AHEAD <= 0 or humanoid.FloorMaterial == Enum.Material.Air then return false end
+	if now < routeRetry and routeRetryDir and move:Dot(routeRetryDir) > 0.97 then return false end
+	local d, hit = bodyCast(center, feetY, move * CONFIG.ROUTE_AHEAD, CONFIG.ROUTE_RADIUS)
+	if not d then return false end
+	routeRetry, routeRetryDir = now + 0.15, move
+	local contact = center + move * d
+	local n = unitFlat(contact - hit.Position)
+	local goal = move
+	-- the face you're looking at (if only your shoulder would clip it, the contact direction will do)
+	local eye = cast(Vector3.new(center.X, feetY + CONFIG.BODY_HEIGHTS[1], center.Z), move * (d + 3))
+	if eye and isSteep(eye) then
+		n = unitFlat(eye.Normal)
+		if move:Dot(n) > -math.sqrt(1 - CONFIG.SIDE_CHOSEN_DOT ^ 2) then return false end -- you chose the side
+		goal = -n
+	end
+	if n.Magnitude < 0.5 or (skipFace and n:Dot(skipFace) > 0.5) then return false end
+	return planRoute(center, feetY, move, contact - move * (SCOUT_GAP * 1.5), n, goal) ~= nil
+end
+
 -- Which way along the wall (+1/-1 along tangent0)
-local function pickSide(center, feetY, tangent0, along0, move, now)
-	if math.abs(along0) >= CONFIG.HEAD_ON_DOT then
+local function pickSide(center, feetY, rhat, dist, tangent0, along0, move, now)
+	local lean = math.abs(along0)
+	local function measured(goal)
+		if not CONFIG.ROUTE then return nil end
+		if now < routeRetry and routeRetryDir and move:Dot(routeRetryDir) > 0.97 then return nil end
+		local lane = CONFIG.ROUTE_RADIUS + SCOUT_GAP
+		local start, into = center + rhat * (lane - dist), -move:Dot(rhat)
+		-- from where you'd actually run into it, not from the spot nearest to you now
+		if into > 0.3 and dist > lane then start += tangent0 * (along0 / into * (dist - lane)) end
+		local s = planRoute(center, feetY, move, start, rhat, goal)
+		if s then
+			side, sideTime = s, now
+		else
+			routeRetry, routeRetryDir = now + 0.15, move
+		end
+		return s
+	end
+	if side and now - sideTime < CONFIG.SIDE_MEMORY then
+		if along0 * side > -0.15 then
+			sideTime = now -- still going that way, or pushing straight in: keep it (no left/right flicker)
+			return side
+		end
+		-- the way you were going is against your input on this wall, but wasn't on the last one: you ran into
+		-- an inside corner. Your input points into it from both walls, so go by the shortest way out.
+		if lastPick and move:Dot(lastPick) > 0.05 and measured(move) then return side end
+	elseif lean < CONFIG.SIDE_CHOSEN_DOT and measured(-rhat) then
+		return side
+	end
+	if lean >= CONFIG.HEAD_ON_DOT then
 		side, sideTime = (along0 > 0) and 1 or -1, now -- you're clearly going one way: that way
 		return side
 	end
-	-- pushing into the wall: keep the side you had (no left/right flicker)
 	if side and now - sideTime < CONFIG.SIDE_MEMORY then
 		sideTime = now
 		return side
 	end
-	-- no side yet: the open one
+	-- no side yet and no end in reach: the open one
 	local plusOpen = isOpen(center, feetY, tangent0, CONFIG.ESCAPE_CHECK)
 	local minusOpen = isOpen(center, feetY, -tangent0, CONFIG.ESCAPE_CHECK)
 	if plusOpen ~= minusOpen then
@@ -666,6 +871,66 @@ local function pickSide(center, feetY, tangent0, along0, move, now)
 	end
 	sideTime = now
 	return side
+end
+
+-- Runs the measured way round: always straight at the furthest point of it you can reach. Returns the
+-- direction, or nil when it's finished / no longer applies (route is cleared then).
+local function followRoute(center, feetY, move, dt, now)
+	local r = route
+	if move:Dot(r.input) < math.cos(math.rad(CONFIG.ROUTE_KEEP_ANGLE)) then
+		route, side, lastPick, routeRetry = nil, nil, nil, 0 -- you turned: measure again / you choose
+		event("route dropped (you turned)")
+		return nil
+	end
+	-- your own direction open, all the way past it? then it's yours again
+	local togo = (r.past - flat(center - r.start):Dot(r.goal)) / math.max(move:Dot(r.goal), 0.3)
+	if canReach(center, feetY, center + move * math.max(togo, CONFIG.ROUTE_CLEAR), CONFIG.ROUTE_RADIUS) then
+		route = nil
+		passing = { input = move, untilT = now + 0.5 }
+		event("past it")
+		return nil
+	end
+	local near = lastWall and now - lastWall.seen < 0.1 and flat(center - lastWall.point).Magnitude or math.huge
+	local radius = math.clamp(near - 0.03, 0.6, CONFIG.ROUTE_RADIUS)
+	local path = r.path
+	if now >= r.scanAt then
+		r.scanAt = now + 0.05
+		r.at = furthest(path, r.at, center, feetY, radius)
+	elseif r.at < #path and canReach(center, feetY, path[r.at + 1], radius) then
+		r.at += 1
+	end
+	-- got there, ran past it, or not getting any closer (circling it): on to the next point
+	local left = flat(path[r.at] - center).Magnitude
+	if r.at ~= r.closeAt then
+		r.closeAt, r.close, r.closeT = r.at, left, now
+	elseif left < r.close - 0.05 then
+		r.close, r.closeT = left, now
+	end
+	if left < 0.35 or (left < 3 and now - r.closeT > 0.08) then
+		if r.at >= #path then
+			route = nil -- ran all of it
+			return nil
+		end
+		r.at += 1
+	elseif now - r.closeT > 0.6 then
+		route, routeRetry = nil, 0 -- getting nowhere: measure again from here
+		event("route lost")
+		return nil
+	end
+	local d = flat(path[r.at] - center)
+	if d.Magnitude < 1e-3 then return nil end
+	if not canReach(center, feetY, path[r.at], 0.6) then
+		r.lost = (r.lost or 0) + dt
+		if r.lost > 0.15 then
+			route, routeRetry = nil, 0 -- pushed off it, or something moved in the way: measure again
+			event("route lost")
+			return nil
+		end
+	else
+		r.lost = 0
+	end
+	side, sideTime = r.side, now
+	return d.Unit
 end
 
 -- Briefly retry the current heading on a stall; obstacle sidesteps are handled separately.
@@ -734,14 +999,19 @@ local function freeMode(center, feetY, move, mag, dt, now)
 		end
 		return "sidestep", move, move + perp * freeSide, mag
 	end
-	local hitAt = bodyCast(center, feetY, move * look)
+	local hitAt, hit = bodyCast(center, feetY, move * look)
 	if not hitAt then return "free", move, nil, mag end
+	-- hitting a face at an angle: a step toward the side it slants away to only puts the hit off, so that side
+	-- has to be clear for that much further to count as a way round
+	local face = unitFlat(hit.Normal)
+	local slant = face:Dot(perp) / math.max(-face:Dot(move), 0.4) -- + = it slants away on the +perp side
 	-- small enough to get round? smallest sidestep on either side
 	local o = CONFIG.DETOUR_STEP
 	while o <= CONFIG.MAX_SIDESTEP + 1e-6 do
 		for _, s in ipairs({ 1, -1 }) do
 			local start = center + perp * (s * o)
-			if not bodyCast(center, feetY, perp * (s * o)) and not bodyCast(start, feetY, move * (hitAt + 2)) then
+			if not bodyCast(center, feetY, perp * (s * o)) 
+					and not bodyCast(start, feetY, move * (hitAt + 2 + math.max(slant * s, 0) * o)) then
 				if hitAt <= o * CONFIG.REACT_SLOPE + CONFIG.REACT_MARGIN then
 					freeSide, freeUntil, freeMove = s, now + 1.5, move
 					event(string.format("SIDESTEP %.1f round something %.1f ahead", o, hitAt))
@@ -771,6 +1041,7 @@ local function decide(dt, now)
 		if attached then releaseWall() end
 		attached = false
 		freeSide, stuckTime, stuckTries, escapeUntil = 0, 0, 0, 0
+		side, route, lastPick, passing, routeRetry = nil, nil, nil, nil, 0 -- you stopped: next time is a fresh choice
 		return "idle", nil, nil, 0
 	end
 	local center = hrp.Position
@@ -778,13 +1049,16 @@ local function decide(dt, now)
 
 	-- Compare world-space player input to the accepted direction of travel.
 	-- Remember the input that chose the side even during a gradual camera sweep.
-	if intentTangent and intentInput and move:Dot(intentTangent) < -0.15
-		and move:Dot(intentTangent) < intentInput:Dot(intentTangent) - 0.12 then
+	local onWay = intentTangent and move:Dot(intentTangent) or 0
+	local reversed = not route and intentTangent and intentInput
+		and onWay < -0.15 and onWay < intentInput:Dot(intentTangent) - 0.12
+	if reversed then
 		releaseWall()
-		if lastWall then
+		lastPick, side, routeRetry = nil, nil, 0
+		if lastWall and (onWay < -CONFIG.SIDE_CHOSEN_DOT or not CONFIG.ROUTE) then
 			local n = lastWall.normal
 			side = move:Dot(Vector3.new(-n.Z, 0, n.X)) >= 0 and 1 or -1
-		end
+		end -- (otherwise it's a half turn: pickSide measures again)
 		sideTime, escapeUntil, freeSide = now, 0, 0
 		smoothDir, lastTarget, targetRate = nil, nil, 0
 		event("INPUT: reversed along wall")
@@ -830,6 +1104,41 @@ local function decide(dt, now)
 		end
 	end
 	dbg.follow = follow
+
+	-- shortest way past something: runs its own line (and cuts the corners)
+	local function runRoute()
+		local dir = followRoute(center, feetY, move, dt, now)
+		if not dir then return nil end
+		freeSide, passing = 0, nil
+		if attached then releaseWall() end
+		attached = false
+		dbg.dist, dbg.away = lastWall and dist or nil, nil
+		local stuck, speed = updateStuck(dt, mag)
+		if stuck then
+			route, routeRetry = nil, 0
+			startEscape(dir, move, now, string.format("stuck going round, speed %.1f", speed))
+			return "escape"
+		end
+		return "route", dir
+	end
+	if not route and not (attached and detour > 0) then
+		planAhead(center, feetY, move, now, rhat)
+	end
+	if route then
+		local m, d = runRoute()
+		if m then return m, move, d or escapeDir, mag end
+	end
+	if passing then
+		if now < passing.untilT and move:Dot(passing.input) > 0.9
+			and canReach(center, feetY, center + move * 3, CONFIG.ROUTE_RADIUS) then
+			if attached then releaseWall() end
+			attached = false
+			updateStuck(dt, mag)
+			return "free", move, nil, mag
+		end
+		passing = nil
+	end
+
 	local extra = follow * CONFIG.CURVE_EXTRA
 	if not rhat or away > (attached and CONFIG.LEAVE_DOT + extra or CONFIG.STICK_DOT + extra) then
 		if attached then
@@ -837,6 +1146,7 @@ local function decide(dt, now)
 			attached = false
 			event("let go of the wall")
 		end
+		if side and now - sideTime > CONFIG.ROUTE_FORGET then side, lastPick = nil, nil end
 		return freeMode(center, feetY, move, mag, dt, now)
 	end
 	if not attached then
@@ -847,7 +1157,22 @@ local function decide(dt, now)
 
 	local tangent0 = Vector3.new(-rhat.Z, 0, rhat.X)
 	local along0 = move:Dot(tangent0)
-	local tangent = tangent0 * pickSide(center, feetY, tangent0, along0, move, now)
+	local tangent = tangent0 * pickSide(center, feetY, rhat, dist, tangent0, along0, move, now)
+	-- inside corner: another wall right in front, the way you're going: that one is your wall now
+	if detour == 0 then
+		local front, frontDist = wallFrom(center, feetY, tangent, CONFIG.DESIRED_WALL_DISTANCE + 0.5)
+		local n = front and unitFlat(front.Normal)
+		if n and front.Instance ~= lastWall.part and n:Dot(tangent) < -0.7 and move:Dot(n) < CONFIG.STICK_DOT then
+			lastPick = tangent
+			lastWall = { point = front.Position, part = front.Instance, normal = n, seen = now }
+			rhat, dist, away = n, frontDist * -n:Dot(tangent), move:Dot(n)
+			tangent0 = Vector3.new(-rhat.Z, 0, rhat.X)
+			along0 = move:Dot(tangent0)
+			tangent = tangent0 * pickSide(center, feetY, rhat, dist, tangent0, along0, move, now)
+			event("inside corner")
+		end
+	end
+	lastPick = tangent
 	if not intentTangent or intentTangent:Dot(tangent) < 0.9 or move:Dot(tangent) > 0.25 then
 		intentInput = move
 	end
@@ -858,6 +1183,13 @@ local function decide(dt, now)
 
 	-- Preserve local unstick and jump behavior on the current wall lane.
 	local stuck, speed = updateStuck(dt, mag)
+	if stuck and CONFIG.ROUTE and stuckTries == 0
+		and planRoute(center, feetY, move, center + rhat * (CONFIG.ROUTE_RADIUS + SCOUT_GAP - dist), rhat, move, true) then
+		stuckTries = 1 -- wedged: whichever way really leads out (stuck again after this: push / jump as before)
+		event("stuck: measured a way out")
+		local out = flat(route.path[route.at] - center)
+		return "route", move, out.Magnitude > 1e-3 and out or tangent, mag
+	end
 	if stuck then
 		startEscape(tangent, move, now, string.format("stuck on a wall, speed %.1f", speed))
 		detour = math.min(detour + CONFIG.UNSTICK_DETOUR, CONFIG.MAX_DETOUR)
@@ -991,7 +1323,7 @@ local lastFrame = { mode = "idle", dev = 0, speed = 0, tax = 1 }
 
 local MODE_COLORS = {
 	hug = Color3.fromRGB(0, 200, 255), detour = Color3.fromRGB(255, 170, 0),
-	escape = Color3.fromRGB(255, 60, 60), sidestep = Color3.fromRGB(255, 120, 255),
+	escape = Color3.fromRGB(255, 60, 60), route = Color3.fromRGB(90, 255, 90), sidestep = Color3.fromRGB(255, 120, 255),
 }
 
 local function visPart(color, size, shape)
@@ -1014,7 +1346,7 @@ local function setDebug(on)
 			hudGui.ResetOnSpawn = false
 			hudGui.DisplayOrder = 50
 			hudLabel = Instance.new("TextLabel")
-			hudLabel.Size = UDim2.fromOffset(560, 170)
+			hudLabel.Size = UDim2.fromOffset(560, 190)
 			hudLabel.Position = UDim2.new(0, 10, 1, -260)
 			hudLabel.BackgroundColor3 = Color3.new(0, 0, 0)
 			hudLabel.BackgroundTransparency = 0.35
@@ -1108,6 +1440,7 @@ local function hudText(now)
 			f.speed, math.floor(f.dev + 0.5), f.tax),
 		string.format("escapes %d  detours %d  backward frames %d  off your line %.1f studs",
 			stats.escapes, stats.detours, stats.backward, stats.offLine),
+		"way round: " .. (route and routeText or "-"),
 		"on: " .. ((attached and lastWall and lastWall.part.Parent) and lastWall.part:GetFullName() or "-"),
 	}
 	if lap then
@@ -1145,8 +1478,8 @@ local function dumpLog()
 			prevMode = e.mode
 		end
 	end
-	out[#out + 1] = string.format("totals: escapes %d, detours %d, backward frames %d, off your line %.1f studs,"
-		.. " ignored hits caught %d", stats.escapes, stats.detours, stats.backward, stats.offLine, stats.ignoredHits)
+	out[#out + 1] = string.format("totals: escapes %d, ways round picked %d, detours %d, backward frames %d, off your line %.1f studs,"
+		.. " ignored hits caught %d", stats.escapes, stats.routes, stats.detours, stats.backward, stats.offLine, stats.ignoredHits)
 	local folders = {}
 	for f in pairs(ignoredFolders) do folders[#folders + 1] = f:GetFullName() end
 	out[#out + 1] = "ignoring: " .. (#folders > 0 and table.concat(folders, ", ") or "(none found!)")
@@ -1200,6 +1533,7 @@ local function onStep(dt)
 	else
 		if attached then releaseWall() end
 		attached, lastWall = false, nil
+		side, route, lastPick, passing, routeRetry = nil, nil, nil, nil, 0
 		move = getInput()
 	end
 
@@ -1227,6 +1561,7 @@ local function onCharacterAdded(c)
 	humanoid = c:WaitForChild("Humanoid", 5)
 	hrp = c:WaitForChild("HumanoidRootPart", 5)
 	lastWall, attached, smoothDir, bodyTurning = nil, false, nil, false
+	side, route, lastPick, passing, routeRetry = nil, nil, nil, nil, 0
 	releaseWall()
 	refreshFilter()
 end
