@@ -12,14 +12,12 @@ end
 -- Ingame: show ONLY a down arrow colored by playtime tier, with SurvivorWins inside
 -- Text only visible within 60 studs (lobby only)
 -- Kills last instance
--- Only runs in placeId 18687417158
+-- Diagnostic copy runs in any place
 
 --========================
--- PLACE CHECK
+-- PLACE DIAGNOSTIC
 --========================
-if game.PlaceId ~= 18687417158 then
-	return
-end
+print("[StatShower] PlaceId", game.PlaceId, "Original place check passed", game.PlaceId == 18687417158)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -721,6 +719,12 @@ connect(Players.PlayerRemoving, removePlayer)
 --========================
 local function refreshVisibility()
     ctrl.visible = ctrl.tabHeld or ctrl.pinned
+    print("[StatShower] Visible", ctrl.visible, "Pinned", ctrl.pinned, "Mode", ctrl.mode)
+    if ctrl.visible then
+        for player, state in pairs(ctrl.perPlayer) do
+            print("[StatShower]", player.Name, state.displayMode or "No display", "Attached", state.bb ~= nil and state.bb.Parent ~= nil, "Within 60 studs", withinRadius(state, TEXT_SHOW_RADIUS))
+        end
+    end
     for plr, pp in pairs(ctrl.perPlayer) do
         if pp.bb then
             if ctrl.visible then
