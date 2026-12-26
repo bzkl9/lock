@@ -4,6 +4,14 @@
 	Sticks you close to walls while you move along them, and gets you past small things in your way.
 	You steer; it shapes the line. Works in shift lock too. Re-running it stops the copy that's running.
 
+	GUIDE (only when a child of Workspace.Players.Killers has your Username attribute)
+	  * Anything in Workspace > Players > Survivors (whatever it's called) that has a "Guide" in it. When something
+	    is in your way and there are two ways round it, it leans to the one that leads to them, even if you
+	    touched the wrong side of it. Once you're round, it's yours again. In the open it never steers you to them.
+	  * It sticks with the way it picked round a thing, so a guide going back and forth doesn't flip you.
+	  * Guides behind you don't count, and aiming clearly along a long wall is still your choice (GUIDE_REACH).
+	  * GUIDE_CHASE = true is the strong version: it runs you all the way to them, the fastest way there is.
+
 	ALONG WALLS
 	  * Get within STICK_DETECT_DISTANCE of a wall while moving along it and it pulls you in to
 	    DESIRED_WALL_DISTANCE while moving along the current wall.
@@ -12,10 +20,6 @@
 	    corner: from up to ROUTE_AHEAD studs out it runs straight at the corner it has to clear, shaves it, and
 	    gives you back control the moment your own direction is open. Aim clearly along the wall (or press
 	    A/D) and you choose the side.
-	  * GUIDE: anything in Workspace > Players > Survivors (whatever it's called) that has a "Guide" in it pulls
-	    the choice its way: it takes the way round that gets you to them soonest. Clip the end of a long wall
-	    with them on the other side and it goes round that end, even if you touched the wrong side of it.
-	    Only guides roughly ahead of you count, so running away from one never turns you round.
 	  * Running into an inside corner: same check, so it doesn't bounce between the two walls.
 	  * Steering away from the wall it eases off, and lets go past LEAVE_DOT.
 
@@ -122,6 +126,18 @@ local CONFIG = {
 	GUIDE = true,
 	GUIDE_PATHS = { { "Players", "Survivors" } }, -- folders (from Workspace): anything in them with a guide counts
 	GUIDE_NAME = "Guide",
+	GUIDE_CHASE = false,           -- true = runs you all the way to them (false = they only sway which way round you go)
+	GUIDE_STICK = 8,               -- the way round it just picked counts as this many studs shorter (fades in 2 s)
+	-- (the next ones, down to GUIDE_BUDGET, are only for GUIDE_CHASE)
+	GUIDE_KEEP_ANGLE = 85,         -- keeps going to them until you aim further away from them than this
+	GUIDE_ARRIVE = 2.5,            -- this close = you're there: steering is yours
+	GUIDE_LEAD = 1.0,              -- aims where they'll be, up to this many seconds ahead (0 = at where they are)
+	GUIDE_REPLAN = 0.3,            -- looks for a better way this often (seconds) while there's something in between
+	GUIDE_SWITCH = 3,              -- commitment: another way must be this many studs better to turn back for it...
+	GUIDE_FORESIGHT = 0.35,        -- choosing between ways: counts on them keeping their direction for this long (seconds)
+	GUIDE_COMMIT = 0.3,            -- ...plus this much of how erratically they move (0 = reacts to every switch)...
+	GUIDE_COMMIT_FRESH = 6,        -- ...plus this many right after choosing (fades over about a second)
+	GUIDE_BUDGET = 220,            -- checks per frame it may spend on planning (lower = lighter, reacts a bit later)
 	GUIDE_RANGE = 200,             -- studs; further away than this doesn't count
 	GUIDE_ANGLE = 75,              -- only guides within this many degrees of where you're heading
 	GUIDE_REACH = 25,              -- you aim clearly along the wall the other way: it still turns you round the near
@@ -202,8 +218,14 @@ local holdLaneUntil = 0
 local side, sideTime = nil, 0   -- which way along the wall (+1/-1 relative to the wall's tangent)
 local intentTangent, intentInput
 local route = nil               -- the measured way round it's running: { side, input, goal, start, past, path, at, ... }
+local aheadRetry, aheadRetryDir = 0, nil -- same, for the look further ahead (its own: it mustn't hold up the one at the wall)
 local routeRetry, routeRetryDir = 0, nil -- nothing found: don't measure again until this time (or you turn)
+local guideMoves = setmetatable({}, { __mode = "k" }) -- owner -> { pos, t, known, drift }: which way they're really going
+local swayed, swayedAt = nil, 0 -- side a guide last tipped it to, and when
+local chase = nil               -- running to a guide: { who, input, plan, search, ... }
+local castUsed = 0              -- raycasts so far (keeps the planning within its budget)
 local guideList, guideScanAt = {}, 0 -- { { owner, inst } }
+local guideOwner = nil
 local guideName = nil           -- the one it's going by right now (for the overlay)
 local passing = nil             -- { input, untilT }: just cleared something, your own line is open: don't pull you back
 local lastPick = nil            -- direction it went along the wall last frame (tells corners from you turning)
@@ -386,6 +408,7 @@ end
 -- raycast / spherecast that never stops on anything ignored (it filters it and looks again)
 local function cast(origin, dir)
 	for _ = 1, 8 do
+		castUsed += 1
 		local hit = workspace:Raycast(origin, dir, params)
 		if not hit then return nil end
 		if not skipHit(hit.Instance) then return hit end
@@ -395,6 +418,7 @@ end
 
 local function sphereCast(origin, radius, dir)
 	for _ = 1, 8 do
+		castUsed += 1
 		local hit = workspace:Spherecast(origin, radius, dir, params)
 		if not hit then return nil end
 		if not skipHit(hit.Instance) then return hit end
@@ -682,6 +706,17 @@ local function releaseWall()
 	intentTangent, intentInput = nil, nil
 end
 
+local guideEnabled = false
+local function isLocalKiller()
+	local actors = workspace:FindFirstChild("Players")
+	local killers = actors and actors:FindFirstChild("Killers")
+	if not killers then return false end
+	for _, killer in ipairs(killers:GetChildren()) do
+		if killer:GetAttribute("Username") == player.Name then return true end
+	end
+	return false
+end
+
 -- GUIDES. Whatever has one in the GUIDE_PATHS folders; looked up a few times a second (people come and go).
 -- Position: the Guide itself if it's something with a place in the world, otherwise whoever it's in.
 local function placeOf(inst)
@@ -705,10 +740,31 @@ local function guidePosition(g)
 	return part and part.Position or nil
 end
 
+-- keeps track of which way each guide is really going (moves back and forth cancel out)
+local movesAt = 0
+local function trackGuides(now)
+	if not guideEnabled or now - movesAt < 0.05 then return end
+	movesAt = now
+	for _, g in ipairs(guideList) do
+		local p = g.inst.Parent and g.owner.Parent and guidePosition(g)
+		if p then
+			local m = guideMoves[g.owner]
+			local dt = m and now - m.t or 1
+			if not m or dt > 0.5 or flat(p - m.pos).Magnitude > 100 * dt + 3 then
+				guideMoves[g.owner] = { pos = p, t = now, known = 0, drift = Vector3.zero }
+			else
+				m.known += dt
+				m.drift = m.drift:Lerp(flat(p - m.pos) / dt, math.max(1 - math.exp(-dt / 0.7), math.min(dt / m.known, 1)))
+				m.pos, m.t = p, now
+			end
+		end
+	end
+end
+
 -- the guide to go by: roughly ahead of you, the closest (one straight ahead beats one off to the side)
 local function currentGuide(center, move, now)
-	guideName = nil
-	if not CONFIG.GUIDE then return nil end
+	guideName, guideOwner = nil, nil
+	if not guideEnabled then return nil end
 	if now >= guideScanAt then
 		guideScanAt = now + 0.3
 		guideList = {}
@@ -729,7 +785,7 @@ local function currentGuide(center, move, now)
 			local dot = move:Dot(d.Unit)
 			local score = dist * (2 - dot)
 			if dot >= math.cos(math.rad(CONFIG.GUIDE_ANGLE)) and score < bestScore then
-				best, bestScore, guideName, found = p, score, g.owner.Name, g
+				best, bestScore, guideName, guideOwner, found = p, score, g.owner.Name, g.owner, g
 			end
 		end
 	end
@@ -745,15 +801,18 @@ local SCOUT_GAP = 0.1 -- kept off the walls (a check that starts touching a part
 
 -- returns "past", "lost" (drop, or nothing to follow) or nil (keep going)
 local function scoutStep(t, start, goal, past, guide)
-	local R, step = CONFIG.ROUTE_RADIUS, CONFIG.ROUTE_STEP
+	local R, step = t.radius or CONFIG.ROUTE_RADIUS, CONFIG.ROUTE_STEP
 	-- can it run on from here, all the way past the wall you were facing? (or: straight at the guide?)
 	local ahead = goal * math.max(past - flat(t.pos - start):Dot(goal), CONFIG.ROUTE_CLEAR)
-	if guide then
+	if t.leave then
+		if t.leave(t) then return "past" end
+		ahead = nil
+	elseif guide then
 		ahead = flat(guide - t.pos)
 		if ahead.Magnitude < 1 then return "past" end
 		ahead = ahead.Unit * math.min(ahead.Magnitude, CONFIG.GUIDE_CLEAR)
 	end
-	if not bodyCast(t.pos, t.y, ahead, R)
+	if ahead and not bodyCast(t.pos, t.y, ahead, R)
 		and not cast(Vector3.new(t.pos.X, t.y + CONFIG.BODY_HEIGHTS[1], t.pos.Z), ahead) then
 		return "past"
 	end
@@ -865,7 +924,7 @@ local function planRoute(center, feetY, move, start, n, goal, anySide, guide)
 			local toGuide = guide and flat(guide - t.pos)
 			local on = goal * CONFIG.ROUTE_CLEAR
 			if toGuide then
-				on = toGuide.Magnitude > 1e-3 and toGuide.Unit * math.min(toGuide.Magnitude, CONFIG.ROUTE_CLEAR) or Vector3.zero
+				on = toGuide.Magnitude > 1e-3 and toGuide.Unit * math.min(toGuide.Magnitude, 1.5) or Vector3.zero
 			end
 			path[#path + 1] = t.pos + on
 			t.at = furthest(path, 0, center, feetY, CONFIG.ROUTE_RADIUS)
@@ -874,6 +933,14 @@ local function planRoute(center, feetY, move, start, n, goal, anySide, guide)
 			for i = t.at + 1, #path do t.cost += flat(path[i] - path[i - 1]).Magnitude end
 			if guide then
 				t.cost += flat(guide - path[#path]).Magnitude -- the whole way to them
+				-- running away from you along that way, or coming at you along it?
+				local moves = guideOwner and guideMoves[guideOwner]
+				if moves and toGuide.Magnitude > 1e-3 then
+					t.cost += moves.drift:Dot(toGuide.Unit) * math.min(t.cost / math.max(humanoid.WalkSpeed, 4), 1)
+				end
+				if swayed == t.side then
+					t.cost -= CONFIG.GUIDE_STICK * math.clamp(1 - (os.clock() - swayedAt) / 2, 0, 1)
+				end
 			else
 				t.cost -= flat(path[#path] - start):Dot(goal)
 			end
@@ -907,12 +974,24 @@ local function planByGuide(center, feetY, move, start, n, now)
 	to = to.Unit
 	if canReach(start, feetY, start + to * math.min(flat(guide - start).Magnitude, CONFIG.GUIDE_CLEAR), CONFIG.ROUTE_RADIUS) then
 		local t = to:Dot(Vector3.new(-n.Z, 0, n.X))
-		if math.abs(t) < 0.3 then return nil end
+		if math.abs(t) < 0.5 then
+			-- right at a corner with them on your side of it: just clear it on that side
+			local along = move:Dot(Vector3.new(-n.Z, 0, n.X))
+			local s = (math.abs(t) > 0.1 and t or along) > 0 and 1 or -1
+			routeText = "past the corner on " .. tostring(guideName) .. "'s side"
+			event("ROUTE " .. routeText)
+			route = { side = s, input = move, goal = to, start = start, past = CONFIG.ROUTE_RADIUS + SCOUT_GAP + 2.5,
+				path = { start, start + to * 3 }, at = 1, scanAt = 0, clear = 12,
+				who = who, whoAngle = signedAngle(unitFlat(guide - center), move) }
+			swayed, swayedAt = s, now
+			return s, true
+		end
 		-- your side, but you're clearly heading the other way along the wall: yours to choose
 		if move:Dot(Vector3.new(-n.Z, 0, n.X)) * t < -CONFIG.SIDE_CHOSEN_DOT * math.abs(t) then return nil end
 		return t > 0 and 1 or -1, false
 	end
 	local s = planRoute(center, feetY, move, start, n, to, false, guide)
+	if s then swayed, swayedAt = s, now end
 	if s then route.who, route.whoAngle = who, signedAngle(unitFlat(guide - center), move) end
 	return s, s ~= nil
 end
@@ -920,10 +999,10 @@ end
 -- Something straight ahead of you, before you're at it: start going round it now.
 local function planAhead(center, feetY, move, now, skipFace)
 	if not CONFIG.ROUTE or CONFIG.ROUTE_AHEAD <= 0 or humanoid.FloorMaterial == Enum.Material.Air then return false end
-	if now < routeRetry and routeRetryDir and move:Dot(routeRetryDir) > 0.97 then return false end
+	if now < aheadRetry and aheadRetryDir and move:Dot(aheadRetryDir) > 0.97 then return false end
 	local d, hit = bodyCast(center, feetY, move * CONFIG.ROUTE_AHEAD, CONFIG.ROUTE_RADIUS)
 	if not d then return false end
-	routeRetry, routeRetryDir = now + 0.15, move
+	aheadRetry, aheadRetryDir = now + 0.15, move
 	local contact = center + move * d
 	local n = unitFlat(contact - hit.Position)
 	local goal, start = move, nil
@@ -941,6 +1020,436 @@ local function planAhead(center, feetY, move, now, skipFace)
 		goal = -n
 	end
 	return planRoute(center, feetY, move, start, n, goal) ~= nil
+end
+
+------------------------------------------------------------------------
+-- RUNNING TO A GUIDE: the fastest way there, all of it
+------------------------------------------------------------------------
+-- Walks a straight line following the ground. Returns true, or false + where it stopped, the face it hit (nil = a
+-- drop) and the ground height there.
+local function walkLine(from, feetY, to, radius)
+	local d = flat(to - from)
+	local len = d.Magnitude
+	if len < 0.05 then return true, from, nil, feetY end
+	local u, p, y, gone = d / len, from, feetY, 0
+	while gone < len - 0.01 do
+		local seg = math.min(6, len - gone)
+		local at, hit = bodyCast(p, y, u * seg, radius)
+		local eye = cast(Vector3.new(p.X, y + CONFIG.BODY_HEIGHTS[1], p.Z), u * seg)
+		if eye and isSteep(eye) and not (at and at <= eye.Distance) then
+			-- (the body check doesn't see something it's already touching; the ray does)
+			at, hit = math.max(eye.Distance - radius, 0), eye
+		end
+		if at then
+			local c = p + u * at
+			local n = unitFlat(c - hit.Position)
+			if hit == eye or n.Magnitude < 0.5 then n = unitFlat(hit.Normal) end
+			return false, c, n, y
+		end
+		for _, f in ipairs({ 0.5, 1 }) do
+			local q = p + u * (seg * f)
+			local g = cast(Vector3.new(q.X, y + 2.5, q.Z), Vector3.new(0, -11, 0))
+			if not g then return false, p, nil, y end
+			y = g.Position.Y
+		end
+		p += u * seg
+		gone += seg
+	end
+	return true, to, nil, y
+end
+
+-- Can you run straight to them? They can be right up against a wall (in a corner), where your body wouldn't fit,
+-- so it's enough to get next to them with nothing in between.
+local function walkToGuide(from, feetY, goal, radius)
+	local d = flat(goal - from)
+	local short = math.min(d.Magnitude, 2)
+	local stop = d.Magnitude > 2.05 and goal - d.Unit * short or from
+	local ok, at, n, y = walkLine(from, feetY, stop, radius)
+	if not ok then return false, at, n, y end
+	local rest = flat(goal - stop)
+	if rest.Magnitude > 0.1 then
+		local hit = cast(Vector3.new(stop.X, y + CONFIG.BODY_HEIGHTS[1], stop.Z), rest)
+		if hit and isSteep(hit) then return false, stop, unitFlat(hit.Normal), y end
+	end
+	return true, goal, nil, y
+end
+
+-- pull a path tight: only the corners you really have to go round. Returns its length, the first corner's index,
+-- the corners, and the direction you'd be running when you get to them.
+local function tighten(path, feetY, goal, pause)
+	local i, y, len, first = 1, feetY, 0, nil
+	local corners, last = {}, nil
+	local n = #path
+	while i < n do
+		local best, step, by = i + 1, 1, nil
+		-- skip ahead in growing steps, then settle
+		while step >= 1 do
+			local j = math.min(best + step, n)
+			if j == best then break end
+			pause()
+			local ok, _, _, ey
+			if j == n then ok, _, _, ey = walkToGuide(path[i], y, goal, CONFIG.ROUTE_RADIUS)
+			else ok, _, _, ey = walkLine(path[i], y, path[j], CONFIG.ROUTE_RADIUS) end
+			if ok then
+				best, by, step = j, ey, step * 2
+			else
+				step = step > 1 and math.floor(step / 4) or 0
+			end
+		end
+		local leg = flat(path[best] - path[i])
+		len += leg.Magnitude
+		if leg.Magnitude > 0.5 then last = leg.Unit end
+		if best < n then corners[#corners + 1] = path[best] end
+		first = first or best
+		if not by then
+			local g = cast(Vector3.new(path[best].X, y + 2.5, path[best].Z), Vector3.new(0, -11, 0))
+			by = g and g.Position.Y or y
+		end
+		i, y = best, by
+	end
+	return len, first or n, corners, last or Vector3.zero
+end
+
+-- Looks for the shortest way from `from` to `goal` round everything in between. Runs straight at the goal; at each
+-- thing in the way it sends a scout along both sides, and always continues whichever is closest to being the
+-- shortest overall. Returns the different ways it found (best first), each with `cost`: its length, plus/minus
+-- how far they'll have moved away from / toward you along it. Runs as a coroutine that pauses when the frame's
+-- budget is spent. drift = where they're really heading (their moves back and forth cancel out), speed = yours.
+local function searchWay(from, feetY, goal, pause, drift, speed, margin)
+	local open, seen, ways, found = {}, {}, {}, nil
+	-- how much further to look once there's a way: another one can be this much longer and still win
+	local extra = drift.Magnitude * 2 + margin
+	local direct = flat(goal - from).Magnitude
+	local maxLen = direct * 3 + 80
+	local function push(item)
+		item.f = item.len + flat(goal - item.pos).Magnitude
+		if item.f <= maxLen then open[#open + 1] = item end
+	end
+	local function key(p, y, tag)
+		return math.floor(p.X / 1.5) .. "," .. math.floor(p.Z / 1.5) .. "," .. math.floor(y / 6) .. tag
+	end
+	-- a scout leaves the edge once heading at the goal gets it closer than it has been (or all the way there);
+	-- leaving earlier would only run it back into something it already went round
+	local function leave(t)
+		local d = flat(goal - t.pos)
+		local dist = d.Magnitude
+		if dist > 5 and not walkLine(t.pos, t.y, t.pos + d.Unit * 5, CONFIG.ROUTE_RADIUS) then
+			t.near = math.min(t.near, dist)
+			return false
+		end
+		if dist > 5 and dist - 5 < t.near - 0.5 then return true end
+		local ok, at = walkToGuide(t.pos, t.y, goal, CONFIG.ROUTE_RADIUS)
+		if ok or flat(goal - at).Magnitude < t.near - 0.5 then return true end
+		t.near = math.min(t.near, dist)
+		return false
+	end
+	push({ pos = from, y = feetY, len = 0, path = { from } })
+	for _ = 1, 700 do
+		pause()
+		local bi = nil
+		for i, it in ipairs(open) do
+			if not bi or it.f < open[bi].f then bi = i end
+		end
+		if not bi then break end
+		local it = open[bi]
+		-- lengths along edges are a bit long (not pulled tight yet), hence the margin
+		if found and it.f * 0.88 >= found.len + extra then break end
+		open[bi] = open[#open]
+		open[#open] = nil
+		if it.n then
+			local before = it.len
+			local r = scoutStep(it, from, Vector3.zero, 0)
+			if r == "past" then
+				push({ pos = it.pos, y = it.y, len = it.len, path = it.path })
+			elseif r ~= "lost" then
+				local k = key(it.pos, it.y, it.side)
+				local been = seen[k]
+				if been and been.by == it and it.len > been.len + 4 then
+					-- going in circles in a crack about as wide as you are: once more, with a wider body that
+					-- doesn't fit in there at all
+					if not it.radius then
+						for c, b in pairs(seen) do
+							if b.by == it then seen[c] = nil end
+						end
+						it.radius = CONFIG.ROUTE_RADIUS * 1.3
+						it.pos, it.y, it.n, it.len, it.turns = it.from.pos + it.from.n * (it.radius - CONFIG.ROUTE_RADIUS),
+							it.from.y, it.from.n, it.from.len, 0
+						it.path = table.clone(it.from.path)
+						push(it)
+					end
+				elseif not been or been.by == it or it.len < been.len - 1 then
+					if not been or been.by ~= it then seen[k] = { len = before, by = it } end
+					push(it)
+				end
+			end
+		else
+			local ok, at, n, y = walkToGuide(it.pos, it.y, goal, CONFIG.ROUTE_RADIUS)
+			if ok then
+				it.path[#it.path + 1] = goal
+				local len, first, corners, last = tighten(it.path, feetY, goal, pause)
+				local way = { path = it.path, len = len, at = first, corners = corners,
+					cost = len + drift:Dot(last) * math.min(len / speed, CONFIG.GUIDE_FORESIGHT) }
+				ways[#ways + 1] = way
+				if not found or len < found.len then found = way end
+				if #ways >= 6 then break end
+			elseif n and n.Magnitude > 0.5 then
+				local d = flat(goal - it.pos).Unit
+				local start = at - d * (SCOUT_GAP * 1.5)
+				local len = it.len + flat(start - it.pos).Magnitude
+				for _, side in ipairs({ 1, -1 }) do
+					local path = table.clone(it.path)
+					path[#path + 1] = start
+					push({ side = side, pos = start, y = y, n = n, len = len, turns = 0, path = path, leave = leave,
+						near = flat(goal - start).Magnitude,
+						from = { pos = start, y = y, n = n, len = len, path = table.clone(path) } })
+				end
+			end
+		end
+	end
+	table.sort(ways, function(a, b) return a.cost < b.cost end)
+	return ways
+end
+
+-- is this the way you're already going? (its first corners are on it)
+local function sameWay(way, plan)
+	for i = 1, math.min(#way.corners, 2) do
+		local near = math.huge
+		for j = math.max(plan.at - 3, 1), #plan.path do
+			near = math.min(near, flat(plan.path[j] - way.corners[i]).Magnitude)
+		end
+		if near > 3.5 then return false end
+	end
+	return true
+end
+
+-- keeps a search going within the budget. Returns true when it's done (result in search.ways)
+local function runSearch(search, budget)
+	if search.done then return true end
+	search.stopAt = castUsed + budget
+	local ok, res = coroutine.resume(search.co)
+	if not ok then
+		search.done = true
+		warn("[AutoWallStick] search: " .. tostring(res))
+	elseif coroutine.status(search.co) == "dead" then
+		search.done, search.ways = true, res
+	end
+	return search.done == true
+end
+
+local function newSearch(from, feetY, goal, now, drift, speed, margin)
+	local search = { goal = goal, startedAt = now, stopAt = 0 }
+	search.co = coroutine.create(function()
+		return searchWay(from, feetY, goal, function()
+			if castUsed >= search.stopAt then coroutine.yield() end
+		end, drift, speed, margin)
+	end)
+	return search
+end
+
+-- how close the nearest wall is (checks that start touching one wouldn't see it, so they use a slimmer body)
+local function bodyRoom(center, feetY)
+	local room = CONFIG.ROUTE_RADIUS
+	for i = 0, 7 do
+		local a = i * math.pi / 4
+		local hit = cast(Vector3.new(center.X, feetY + CONFIG.BODY_HEIGHTS[1], center.Z),
+			Vector3.new(math.sin(a), 0, math.cos(a)) * (CONFIG.ROUTE_RADIUS + 0.1))
+		if hit then room = math.min(room, hit.Distance - 0.03) end
+	end
+	return math.max(room, 0.6)
+end
+
+-- where they'll be by the time you get there: straight on from how they're moving, but never through a wall
+local function leadPoint(c, center, pos, feetY, dist, speed, now, maxLead)
+	if c.lastPos and now > c.lastT then
+		local step = flat(pos - c.lastPos)
+		local dt = now - c.lastT
+		if step.Magnitude > 100 * dt + 3 then
+			c.vel, c.drift, c.pace = Vector3.zero, Vector3.zero, 0 -- teleported
+		else
+			c.known += dt
+			local k = math.max(1 - math.exp(-dt / 0.7), math.min(dt / c.known, 1)) -- (a plain average at first)
+			c.vel = c.vel:Lerp(step / dt, 1 - math.exp(-dt / 0.12)) -- right now
+			c.drift = c.drift:Lerp(step / dt, k)                    -- where they're really going
+			c.pace += (step.Magnitude / dt - c.pace) * k             -- how fast, whichever way
+		end
+	end
+	c.lastPos, c.lastT = pos, now
+	local v = c.vel
+	if CONFIG.GUIDE_LEAD <= 0 or v.Magnitude < 3 then return pos end
+	-- time to meet them: |d + v t| = speed * t
+	local d = flat(pos - center)
+	local a, b, k = v:Dot(v) - speed * speed, 2 * d:Dot(v), d:Dot(d)
+	local t = dist / speed
+	if math.abs(a) > 1 then
+		local disc = b * b - 4 * a * k
+		if disc >= 0 then
+			local r = math.sqrt(disc)
+			local t1, t2 = (-b - r) / (2 * a), (-b + r) / (2 * a)
+			local lo, hi = math.min(t1, t2), math.max(t1, t2)
+			t = lo > 0 and lo or hi > 0 and hi or t
+		else
+			t = CONFIG.GUIDE_LEAD
+		end
+	end
+	t = math.max(t, dist / speed * 0.5)
+	local move = v * math.min(t, maxLead)
+	local hit = cast(Vector3.new(pos.X, feetY + CONFIG.BODY_HEIGHTS[1], pos.Z), move)
+	if hit and isSteep(hit) then
+		move = move.Unit * math.max(hit.Distance - 1.2, 0) -- they'll have to turn there
+	end
+	return pos + move
+end
+
+-- Returns the direction to run, or nil = no guide to run to right now (or no way found yet).
+local function chaseGuide(center, feetY, move, mag, dt, now)
+	if not (guideEnabled and CONFIG.GUIDE_CHASE) then chase = nil; return nil end
+	local c = chase
+	if c then
+		-- still going to them?
+		local p = c.who.inst.Parent and c.who.owner.Parent and guidePosition(c.who)
+		local to = p and flat(p - center)
+		if not to or to.Magnitude < CONFIG.GUIDE_ARRIVE or to.Magnitude > CONFIG.GUIDE_RANGE * 1.1 then
+			chase = nil
+		else
+			local toward = move:Dot(to.Unit) >= math.cos(math.rad(CONFIG.GUIDE_KEEP_ANGLE))
+			-- going round something they can be off to the side for a while: fine as long as you keep your aim
+			local same = c.plan and move:Dot(c.input) >= math.cos(math.rad(CONFIG.ROUTE_KEEP_ANGLE))
+			if toward then c.input = move end
+			if not toward and not same then
+				chase = nil
+				event("guide let go (you aimed away)")
+			end
+		end
+		c = chase
+	end
+	-- pick one (now and then also check whether another one has become the better choice)
+	if not c or now >= c.pickAt then
+		local _, who = currentGuide(center, move, now)
+		if who and (not c or who.owner ~= c.who.owner) then
+			local p = guidePosition(who)
+			local old = c and guidePosition(c.who)
+			if p and flat(p - center).Magnitude >= CONFIG.GUIDE_ARRIVE
+				and (not old or flat(p - center).Magnitude < 0.6 * flat(old - center).Magnitude) then
+				chase = { who = who, input = move, vel = Vector3.zero, drift = Vector3.zero, pace = 0, known = 0, pickAt = 0, turnedAt = -10, seeAt = 0, scanAt = 0, failAt = 0 }
+				c = chase
+				event("GUIDE " .. who.owner.Name)
+			end
+		end
+		if not c then return nil end
+		c.pickAt = now + 0.5
+	end
+
+	local speed = math.max(humanoid.WalkSpeed * mag, 4)
+	local pos = guidePosition(c.who)
+	local dist = flat(pos - center).Magnitude
+	local goal = leadPoint(c, center, pos, feetY, c.plan and c.plan.left or dist, speed, now,
+		c.sees and CONFIG.GUIDE_LEAD or math.min(CONFIG.GUIDE_LEAD, 0.35)) -- (out of sight: the ways are weighed instead)
+	guideName = c.who.owner.Name
+	local radius = bodyRoom(center, feetY)
+
+	-- nothing in between: straight at them
+	if now >= c.seeAt then
+		c.seeAt = now + (c.sees and 0.05 or 0.03)
+		c.aim = goal
+		c.sees = walkToGuide(center, feetY, goal, radius)
+		if not c.sees and flat(goal - pos).Magnitude > 0.5 then
+			c.aim = pos
+			c.sees = walkToGuide(center, feetY, pos, radius)
+		end
+		c.aimOff = c.aim - pos
+	end
+	if c.sees then
+		c.plan, c.search = nil, nil
+		routeText = string.format("straight to %s, %.0f studs", guideName, dist)
+		local d = flat(pos + c.aimOff - center)
+		return d.Magnitude > 0.1 and d.Unit or move
+	end
+
+	-- something in between: plan the whole way, and keep looking for a better one
+	local plan = c.plan
+	if not c.search and now >= c.failAt
+		and (not plan or now - plan.madeAt >= CONFIG.GUIDE_REPLAN or flat(goal - plan.goal).Magnitude > 6) then
+		-- what turning back has to be worth
+		local commit = CONFIG.GUIDE_SWITCH + CONFIG.GUIDE_COMMIT * math.max(c.pace - c.drift.Magnitude, 0)
+			+ CONFIG.GUIDE_COMMIT_FRESH * math.exp(-(now - c.turnedAt) / 0.7)
+		c.search = newSearch(center, feetY, goal, now, c.drift, speed, plan and commit or 2)
+		c.search.commit = commit
+	end
+	if c.search and runSearch(c.search, plan and CONFIG.GUIDE_BUDGET or CONFIG.GUIDE_BUDGET * 2.5) then
+		local ways, commit = c.search.ways, c.search.commit
+		c.search = nil
+		local best = ways and ways[1]
+		if best then
+			-- the way you're on, measured again; another one only if it's enough better
+			local pick, switched = best, true
+			if plan then
+				for _, w in ipairs(ways) do
+					if sameWay(w, plan) then
+						if w.cost - best.cost < commit then pick, switched = w, false end
+						break
+					end
+				end
+			end
+			if switched then
+				if plan then c.turnedAt = now end
+				stats.routes += 1
+				local alt = ways[2]
+				event(string.format("WAY to %s: %.0f studs%s%s", guideName, pick.len,
+					alt and string.format(", next best costs %.0f more", alt.cost - pick.cost) or "",
+					plan and " (worth switching)" or ""))
+			end
+			plan = { path = pick.path, at = pick.at, goal = goal, madeAt = now, len = pick.len, left = pick.len }
+			c.plan, c.scanAt = plan, 0
+		elseif not plan then
+			c.failAt = now + 0.5 -- no way there: the rest of the script handles it, try again in a moment
+			event("no way to " .. guideName .. " found")
+			return nil
+		else
+			plan.madeAt = now
+		end
+	end
+	if not plan then
+		-- still working it out (a few frames): start running at them meanwhile
+		return c.search and flat(pos - center).Unit or nil
+	end
+
+	-- run it: always at the furthest point of it you can reach in a straight line
+	local path = plan.path
+	path[#path] = goal
+	if now >= c.scanAt then
+		c.scanAt = now + 0.03
+		local step = 1
+		while plan.at < #path do
+			local j = math.min(plan.at + step, #path)
+			local ok
+			if j == #path then ok = walkToGuide(center, feetY, goal, radius)
+			else ok = walkLine(center, feetY, path[j], radius) end
+			if ok then
+				plan.at, step = j, step * 2
+			elseif step > 1 then
+				step = 1
+			else
+				break
+			end
+		end
+	end
+	local left = flat(path[plan.at] - center).Magnitude
+	if plan.at ~= plan.closeAt then
+		plan.closeAt, plan.close, plan.closeT = plan.at, left, now
+	elseif left < plan.close - 0.05 then
+		plan.close, plan.closeT = left, now
+	end
+	if plan.at < #path and (left < 0.35 or (left < 3 and now - plan.closeT > 0.08)) then
+		plan.at += 1 -- there, or circling it: on to the next point
+	elseif now - plan.closeT > 0.35 then
+		c.plan = nil -- not getting any closer: plan again from here
+		event("way lost")
+	end
+	local d = flat(path[plan.at] - center)
+	plan.left = d.Magnitude
+	for i = plan.at + 1, #path do plan.left += flat(path[i] - path[i - 1]).Magnitude end
+	routeText = string.format("way to %s, %.0f studs to go", guideName, plan.left)
+	return d.Magnitude > 0.1 and d.Unit or move
 end
 
 -- Which way along the wall (+1/-1 along tangent0)
@@ -1058,6 +1567,7 @@ local function followRoute(center, feetY, move, dt, now)
 		r.lost = 0
 	end
 	side, sideTime = r.side, now
+	if r.who then swayedAt = now end
 	return d.Unit
 end
 
@@ -1157,6 +1667,19 @@ end
 -- DECIDE: returns mode, your input, the direction to go (nil = leave it to you), strength
 ------------------------------------------------------------------------
 local function decide(dt, now)
+	local allowed = CONFIG.GUIDE and isLocalKiller()
+	if guideEnabled and not allowed then
+		-- Drop decisions that could otherwise outlive a role change.
+		if chase or (route and route.who) or (guideOwner and not route) then
+			route, side, lastPick, routeRetry, escapeUntil = nil, nil, nil, 0, 0
+			intentTangent, intentInput = nil, nil
+			smoothDir, lastTarget, targetRate = nil, nil, 0
+		end
+		chase, guideOwner, guideName, swayed, swayedAt = nil, nil, nil, nil, 0
+		guideList, guideScanAt = {}, 0
+		table.clear(guideMoves)
+	end
+	guideEnabled = allowed
 	dbg.dist, dbg.away = nil, nil
 	local move, mag = getInput()
 	if move and prevMove then
@@ -1169,7 +1692,7 @@ local function decide(dt, now)
 		if attached then releaseWall() end
 		attached = false
 		freeSide, stuckTime, stuckTries, escapeUntil = 0, 0, 0, 0
-		side, route, lastPick, passing, routeRetry = nil, nil, nil, nil, 0 -- you stopped: next time is a fresh choice
+		side, route, lastPick, passing, routeRetry, chase = nil, nil, nil, nil, 0, nil -- you stopped: next time is a fresh choice
 		return "idle", nil, nil, 0
 	end
 	local center = hrp.Position
@@ -1204,6 +1727,22 @@ local function decide(dt, now)
 			stuckTime = 0
 			return "escape", move, escapeDir, mag
 		end
+	end
+
+	-- a guide you're heading for: the fastest way to them, nothing else matters
+	trackGuides(now)
+	if guideEnabled and not CONFIG.GUIDE_CHASE and now >= guideScanAt then currentGuide(center, move, now) end
+	local toGuide = chaseGuide(center, feetY, move, mag, dt, now)
+	if toGuide then
+		if attached then releaseWall() end
+		attached, lastWall, route, passing, side, lastPick, freeSide = false, nil, nil, nil, nil, nil, 0
+		local stuck, speed = updateStuck(dt, mag)
+		if stuck then
+			chase.plan, chase.search, chase.seeAt = nil, nil, 0
+			startEscape(toGuide, move, now, string.format("stuck on the way to the guide, speed %.1f", speed))
+			return "escape", move, escapeDir, mag
+		end
+		return "guide", move, toGuide, mag
 	end
 
 	local prevPart = lastWall and lastWall.part
@@ -1451,7 +1990,8 @@ local lastFrame = { mode = "idle", dev = 0, speed = 0, tax = 1 }
 
 local MODE_COLORS = {
 	hug = Color3.fromRGB(0, 200, 255), detour = Color3.fromRGB(255, 170, 0),
-	escape = Color3.fromRGB(255, 60, 60), route = Color3.fromRGB(90, 255, 90), sidestep = Color3.fromRGB(255, 120, 255),
+	escape = Color3.fromRGB(255, 60, 60), route = Color3.fromRGB(90, 255, 90),
+	guide = Color3.fromRGB(255, 255, 80), sidestep = Color3.fromRGB(255, 120, 255),
 }
 
 local function visPart(color, size, shape)
@@ -1568,7 +2108,7 @@ local function hudText(now)
 			f.speed, math.floor(f.dev + 0.5), f.tax),
 		string.format("escapes %d  detours %d  backward frames %d  off your line %.1f studs",
 			stats.escapes, stats.detours, stats.backward, stats.offLine),
-		"way round: " .. (route and routeText or "-"),
+		"way: " .. ((route or chase) and routeText or "-"),
 		"on: " .. ((attached and lastWall and lastWall.part.Parent) and lastWall.part:GetFullName() or "-"),
 	}
 	if lap then
@@ -1661,7 +2201,7 @@ local function onStep(dt)
 	else
 		if attached then releaseWall() end
 		attached, lastWall = false, nil
-		side, route, lastPick, passing, routeRetry = nil, nil, nil, nil, 0
+		side, route, lastPick, passing, routeRetry, chase = nil, nil, nil, nil, 0, nil
 		move = getInput()
 	end
 
@@ -1689,7 +2229,7 @@ local function onCharacterAdded(c)
 	humanoid = c:WaitForChild("Humanoid", 5)
 	hrp = c:WaitForChild("HumanoidRootPart", 5)
 	lastWall, attached, smoothDir, bodyTurning = nil, false, nil, false
-	side, route, lastPick, passing, routeRetry = nil, nil, nil, nil, 0
+	side, route, lastPick, passing, routeRetry, chase = nil, nil, nil, nil, 0, nil
 	releaseWall()
 	refreshFilter()
 end
