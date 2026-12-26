@@ -103,7 +103,7 @@ local CONFIG = {
 
 	-- sticking
 	STICK_DETECT_DISTANCE = 4,     -- walls closer than this (from your center) pull you in
-	DESIRED_WALL_DISTANCE = 1.08,  -- center-to-wall target on the straight
+	DESIRED_WALL_DISTANCE = 1.2,  -- center-to-wall target on the straight
 	STICK_DOT = 0.18,              -- grabs a wall only if you're not steering away from it more than this (~10 deg)
 	BLEND_FROM = 0.1,              -- steering away more than this (~6 deg) it starts easing off...
 	LEAVE_DOT = 0.3,               -- ...and lets go past this (~17 deg)
