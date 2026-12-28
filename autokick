@@ -1,0 +1,28 @@
+-- LocalScript in StarterPlayer > StarterPlayerScripts
+local player = game:GetService("Players").LocalPlayer
+local storage = game:GetService("ReplicatedStorage")
+
+local function shouldKick()
+    local timer = storage:FindFirstChild("RoundTimer")
+    if not timer or not timer:IsA("StringValue") then return false end
+    if not timer.Value:match("^%s*Round ends in:%s*$") then return false end
+
+    local seconds = tonumber(timer:GetAttribute("TimeLeft"))
+    if seconds ~= 2 then return false end
+
+    local folder = workspace:FindFirstChild("Players")
+    local killers = folder and folder:FindFirstChild("Killers")
+    if not killers then return false end
+
+    for _, killer in ipairs(killers:GetChildren()) do
+        if killer:GetAttribute("Username") == player.Name then
+            return true
+        end
+    end
+    return false
+end
+
+while not shouldKick() do
+    task.wait(0.05)
+end
+player:Kick("Auto-disconnected as killer with 2 seconds left.")
