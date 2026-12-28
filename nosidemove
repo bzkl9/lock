@@ -1,0 +1,76 @@
+-- LocalScript in StarterPlayer > StarterPlayerScripts
+local player = game:GetService("Players").LocalPlayer
+local runService = game:GetService("RunService")
+local MINIMUM = 0.975
+local roles = {"Killers", "Survivors"}
+
+local function findCharacter()
+    local roster = workspace:FindFirstChild("Players")
+    if not roster then return end
+    local match
+    for _, role in ipairs(roles) do
+        local folder = roster:FindFirstChild(role)
+        if folder then
+            for _, model in ipairs(folder:GetChildren()) do
+                if model:GetAttribute("Username") == player.Name then
+                    if model == player.Character then return model end
+                    match = match or model
+                end
+            end
+        end
+    end
+    return match
+end
+
+local function isMoving(model)
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    local root = humanoid and humanoid.RootPart
+    if not root or humanoid.Health <= 0 or humanoid.MoveDirection.Magnitude <= 0.01 then
+        return false
+    end
+    local v = root.AssemblyLinearVelocity
+    return v.X * v.X + v.Z * v.Z > 0.01
+end
+
+local character, target, connection, previous
+
+local function release()
+    if connection then connection:Disconnect() end
+    if previous and target.Parent and target.Value == MINIMUM then
+        target.Value = previous
+    end
+    character, target, connection, previous = nil, nil, nil, nil
+end
+
+local function enforce()
+    if not target or not isMoving(character) then return end
+    local value = target.Value
+    if value < MINIMUM then
+        previous = value
+        target.Value = MINIMUM
+    elseif value > MINIMUM then
+        previous = nil
+    end
+end
+
+local function update()
+    local model = findCharacter()
+    local speeds = model and model:FindFirstChild("SpeedMultipliers")
+    local value = speeds and speeds:FindFirstChild("DirectionalMovement")
+    if not value or not value:IsA("NumberValue") or not isMoving(model) then
+        if target then release() end
+        return
+    end
+    if target ~= value or character ~= model then
+        release()
+        character, target = model, value
+        connection = target:GetPropertyChangedSignal("Value"):Connect(enforce)
+    end
+    enforce()
+end
+
+local heartbeat = runService.Heartbeat:Connect(update)
+script.Destroying:Connect(function()
+    heartbeat:Disconnect()
+    release()
+end)
