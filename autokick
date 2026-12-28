@@ -8,7 +8,7 @@ local function shouldKick()
     if not timer.Value:match("^%s*Round ends in:%s*$") then return false end
 
     local seconds = tonumber(timer:GetAttribute("TimeLeft"))
-    if seconds ~= 2 then return false end
+    if seconds ~= 1 then return false end
 
     local folder = workspace:FindFirstChild("Players")
     local killers = folder and folder:FindFirstChild("Killers")
@@ -25,4 +25,4 @@ end
 while not shouldKick() do
     task.wait(0.05)
 end
-player:Kick("Auto-disconnected as killer with 2 seconds left.")
+player:Kick("Auto-disconnected as killer with 1 seconds left.")
